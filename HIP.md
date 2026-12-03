@@ -37,6 +37,12 @@ output collected in dlls/.
   means bundling those (large).
 - If the runtime is missing or too old, ggml-hip simply fails to load and
   TWhisper carries on with the other backends (Vulkan remains). No crash.
+- BUT (2026-11-25, owner's ROG Ally on Windows, Z1 Extreme = gfx1103):
+  the runtime IS there (the driver brings it to every AMD GPU), ggml-hip
+  loads and the program ENDS - at every start, until ggml-hip.dll was
+  renamed. Where exactly is not known (no log of such a start seen).
+  TWhisper-34's guard file (WhisperSetBackendGuard) makes that one end,
+  not one at every start; see CLAUDE.md "Backend guard".
 
 ## HIP SDK for Windows 7.x - facts
 
