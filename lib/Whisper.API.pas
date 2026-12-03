@@ -23,11 +23,13 @@
 
   @bold(Backends.) whisper.cpp does not load ggml's backends itself. After
   loading the libraries, @link(TWhisperLib.Load) calls
-  ggml_backend_load_all_from_path on the library folder: with a
-  GGML_BACKEND_DL build that loads every backend DLL found there (the best
-  CPU variant, CUDA, Vulkan, HIP, ...), skipping any whose runtime is
-  missing; with a build that links its backends in, it finds nothing extra
-  and changes nothing. On Windows the library folder is put on the DLL
+  ggml_backend_load for every backend library found in the library folder,
+  in ggml's order (the best CPU variant, CUDA, Vulkan, HIP, ...), then
+  ggml_backend_load_all_from_path; a backend whose runtime is missing is
+  skipped; with a build that links its backends in, nothing extra is found
+  and nothing changes. A backend that ENDS THE PROGRAM while it loads is
+  left out from the next start on when a guard file is set
+  (@link(WhisperSetBackendGuard), @link(TWhisperLib.BackendsLeftOut)). On Windows the library folder is put on the DLL
   search path while that runs, so a backend's own runtime DLLs
   (cudart64_*.dll, hipblas.dll, ...) are found next to it.
   @link(TWhisperLib.Devices) lists the result; a device is chosen per model
@@ -344,6 +346,9 @@ type
     ggml_backend_load_all_from_path: procedure(dir_path: PAnsiChar); cdecl;
     { Loads one backend library and registers it. }
     ggml_backend_load: function(path: PAnsiChar): PGgmlBackendReg; cdecl;
+    { Takes a backend loaded with ggml_backend_load out of the registry,
+      with its devices, and unloads its library. }
+    ggml_backend_unload: procedure(reg: PGgmlBackendReg); cdecl;
     { Number of registered backends. }
     ggml_backend_reg_count: function: NativeUInt; cdecl;
     { A registered backend. }
@@ -413,6 +418,8 @@ type
     FLibraryFolder: string;
     { Backing field of @link(BackendsLoaded). }
     FBackendsLoaded: Boolean;
+    { Backing field of @link(BackendsLeftOut). }
+    FBackendsLeftOut: TStringList;
     { @true while Load runs: log lines (ggml reporting the backends it
       loads or skips) go to LoadLog instead of stderr. }
     FCapturing: Boolean;
@@ -439,9 +446,27 @@ type
     { Opens ggml and ggml-base (already in the process) and binds the
       device exports. }
     procedure BindGgml;
-    { Calls ggml_backend_load_all_from_path(AFolder) once (AFolder = '': the
-      executable's folder and the current directory). }
+    { Loads the backends once: from AFolder one at a time
+      (LoadBackendsOneByOne), then ggml_backend_load_all_from_path(AFolder)
+      unless one was left out; AFolder = '': ggml's own search (the
+      executable's folder and the current directory), unguarded. }
     procedure LoadBackends(const AFolder: string);
+    { @true when AFolder holds a library of the backend AName ('hip'):
+      the plain one or a variant. }
+    function BackendPresent(const AFolder, AName: string): Boolean;
+    { The library ggml would load for the backend AName from AFolder: the
+      variant with the highest score on this machine, else the plain one.
+      @returns(the file with its folder; '' = none) }
+    function BestBackendFile(const AFolder, AName: string): string;
+    { Reads every device of a backend just loaded (name, description,
+      memory), so that a backend that fails there fails while the guard
+      file names it. }
+    procedure TouchBackendDevices(AReg: PGgmlBackendReg);
+    { Loads the backends of AFolder one at a time in ggml's order, each
+      named in the guard file first (@link(WhisperSetBackendGuard)); leaves
+      out the ones noted there.
+      @returns(@true when a backend was left out) }
+    function LoadBackendsOneByOne(const AFolder: string): Boolean;
     { Binds every export. }
     procedure BindAll;
     { Hooks or unhooks whisper_log_set depending on the listeners. }
@@ -588,17 +613,42 @@ type
       through the OS search path (located with GetModuleFileNameW / dladdr);
       '' only when the OS could not tell. Backends are loaded from here. }
     property LibraryFolder: string read FLibraryFolder;
-    { @true once ggml_backend_load_all_from_path has run. }
+    { @true once the backends have been loaded. }
     property BackendsLoaded: Boolean read FBackendsLoaded;
     { What happened while loading: libraries loaded, dependencies skipped,
       and ggml's own lines about the backends it loaded or skipped (CUDA /
       Vulkan devices found, ...). }
     property LoadLog: TStringList read FLoadLog;
+    { The backends not loaded because they ended the program at an earlier
+      start, or failed now: one sentence each, for the person at the
+      machine (also in @link(LoadLog)). Empty when all were loaded. }
+    property BackendsLeftOut: TStringList read FBackendsLeftOut;
   end;
 
 { One line describing a device, e.g. 'CUDA0 - NVIDIA GeForce RTX 4070
   (GPU, CUDA, 11.2 of 12.0 GB free)'. }
 function WhisperDeviceText(const ADevice: TWhisperDevice): string;
+
+{ Names the guard file for the backends; call it BEFORE
+  @link(TWhisperLib.Load). A backend's library can end the whole process
+  while it is loaded (AMD's graphics driver brings HIP's runtime to GPUs
+  HIP cannot run on - ROG Ally, Windows, 2026-11-25): nothing can catch
+  that. With a guard file, Load writes each backend's name into it before
+  touching the library and takes it out afterwards; a start that finds a
+  name there leaves that backend out, says so in
+  @link(TWhisperLib.BackendsLeftOut) and goes on with the others - so the
+  program ends once, not at every start. The backend is tried again when
+  its file's time changes (a new build) or the guard file is deleted (after
+  a driver update). Without a guard file the backends are still loaded one
+  at a time, and an error the program survives leaves that backend out for
+  the run.
+  @param(AFileName  a small text file the program may write, with its
+    folder - beside its settings; '' = no guard) }
+procedure WhisperSetBackendGuard(const AFileName: string);
+
+{ The guard file set with @link(WhisperSetBackendGuard).
+  @returns(the file name; '' = none) }
+function WhisperBackendGuard: string;
 
 implementation
 
@@ -618,9 +668,68 @@ const
     'ggml-metal', 'ggml-cuda', 'ggml-hip', 'ggml-musa', 'ggml-vulkan', 'ggml-opencl',
     'ggml-sycl', 'ggml-cann', 'ggml-zdnn', 'ggml-webgpu', 'ggml-rpc', 'ggml');
 
+  { ggml's backends, in the order ggml_backend_load_all_from_path loads
+    them (ggml-backend-reg.cpp, ggml 1.0 = whisper.cpp 1.9.6): the order
+    of the devices, which whisper.cpp's gpu_device counts in. CHECK IT
+    AGAINST THAT FUNCTION with every new whisper.cpp. }
+  GGML_BACKEND_NAMES: array[0..15] of string = ('blas', 'zendnn', 'zdnn', 'cann', 'cuda', 'hip', 'metal',
+    'rpc', 'sycl', 'vulkan', 'virtgpu', 'opencl', 'hexagon', 'musa', 'openvino', 'cpu');
+  {$ifdef MSWINDOWS}
+  { How ggml names a backend's library: this, the name, the extension. }
+  GGML_BACKEND_PREFIX = 'ggml-';
+  { The extension of a backend's library, as ggml looks for it. }
+  GGML_BACKEND_EXT = '.dll';
+  {$else}
+  { How ggml names a backend's library: this, the name, the extension. }
+  GGML_BACKEND_PREFIX = 'libggml-';
+  { The extension of a backend's library, as ggml looks for it (macOS
+    too). }
+  GGML_BACKEND_EXT = '.so';
+  {$endif}
+  { Guard file: the backend being loaded ('loading=hip'). }
+  GUARD_LOADING = 'loading';
+  { Guard file: a backend to leave out ('skip.hip=<when>|<its file's
+    time>'). }
+  GUARD_SKIP = 'skip.';
+
 var
   { The loaded library (nil when not loaded). }
   GWhisperLib: TWhisperLib = nil;
+  { The guard file (WhisperSetBackendGuard); '' = none. }
+  GBackendGuardFile: string = '';
+
+procedure WhisperSetBackendGuard(const AFileName: string);
+begin
+  GBackendGuardFile := AFileName;
+end;
+
+function WhisperBackendGuard: string;
+begin
+  Result := GBackendGuardFile;
+end;
+
+{ When a file was last written, as digits; '' = no such file. }
+function BackendFileStamp(const AFile: string): string;
+var
+  DT: TDateTime;
+begin
+  Result := '';
+  if FileExists(AFile) and FileAge(AFile, DT) then
+    Result := FormatDateTime('yyyymmddhhnnss', DT);
+end;
+
+{ A backend's name for a person: 'AMD ROCm (ggml-hip)'. }
+function BackendTitle(const AName: string): string;
+begin
+  if AName = 'hip' then
+    Result := 'AMD ROCm (ggml-hip)'
+  else if AName = 'cuda' then
+    Result := 'NVIDIA CUDA (ggml-cuda)'
+  else if AName = 'vulkan' then
+    Result := 'Vulkan (ggml-vulkan)'
+  else
+    Result := 'ggml-' + AName;
+end;
 
 { File names of a library stem on this platform, most specific first.
   AVersion: the library's version number in its file name ('' = none),
@@ -750,6 +859,7 @@ begin
   FLogLock := TCriticalSection.Create;
   FLoadLog := TStringList.Create;
   FGgmlMissing := TStringList.Create;
+  FBackendsLeftOut := TStringList.Create;
   FEnforceLayout := True;
 end;
 
@@ -770,6 +880,7 @@ begin
   FreeAndNil(FDeps);
   FreeAndNil(FLoadLog);
   FreeAndNil(FGgmlMissing);
+  FreeAndNil(FBackendsLeftOut);
   FreeAndNil(FLogLock);
   inherited;
 end;
@@ -877,6 +988,7 @@ begin
   FGgmlBaseLib := OpenLib(GGML_DEPENDENCIES[Low(GGML_DEPENDENCIES)]);
   G(FGgmlFlat.ggml_backend_load_all_from_path, 'ggml_backend_load_all_from_path');
   G(FGgmlFlat.ggml_backend_load, 'ggml_backend_load');
+  G(FGgmlFlat.ggml_backend_unload, 'ggml_backend_unload');
   G(FGgmlFlat.ggml_backend_reg_count, 'ggml_backend_reg_count');
   G(FGgmlFlat.ggml_backend_reg_get, 'ggml_backend_reg_get');
   G(FGgmlFlat.ggml_backend_reg_name, 'ggml_backend_reg_name');
@@ -893,12 +1005,239 @@ begin
       [FGgmlMissing.Count, FGgmlMissing.CommaText]));
 end;
 
+function TWhisperLib.BackendPresent(const AFolder, AName: string): Boolean;
+var
+  SR: TSearchRec;
+  Dir: string;
+begin
+  Dir := IncludeTrailingPathDelimiter(AFolder);
+  Result := FileExists(Dir + GGML_BACKEND_PREFIX + AName + GGML_BACKEND_EXT);
+  if Result then
+    Exit;
+  if FindFirst(Dir + GGML_BACKEND_PREFIX + AName + '-*' + GGML_BACKEND_EXT, faAnyFile, SR) = 0 then
+  begin
+    Result := True;
+    SysUtils.FindClose(SR);
+  end;
+end;
+
+function TWhisperLib.BestBackendFile(const AFolder, AName: string): string;
+type
+  TGgmlBackendScore = function: Int32; cdecl;
+var
+  SR: TSearchRec;
+  Dir, Prefix, Path: string;
+  VarLib: TWhisperDynLib;
+  Score: TGgmlBackendScore;
+  S, Best: Int32;
+begin
+  Result := '';
+  Best := 0;
+  Dir := IncludeTrailingPathDelimiter(AFolder);
+  Prefix := GGML_BACKEND_PREFIX + AName + '-';
+  // as ggml_backend_load_best: the variants ([lib]ggml-<name>-*) are asked
+  // for their score on this machine, the highest wins
+  if FindFirst(Dir + Prefix + '*' + GGML_BACKEND_EXT, faAnyFile, SR) = 0 then
+    try
+      repeat
+        if ((SR.Attr and faDirectory) = 0) and AnsiStartsText(Prefix, SR.Name) and
+          AnsiEndsText(GGML_BACKEND_EXT, SR.Name) then
+        begin
+          Path := Dir + SR.Name;
+          VarLib := TWhisperDynLib.Load(Path, False);
+          if VarLib = nil then
+            FLoadLog.Add('Backend variant ' + Path + ': not loaded')
+          else
+            try
+              Score := nil;
+              if VarLib.HasSymbol('ggml_backend_score') then
+                VarLib.Bind(Score, 'ggml_backend_score', False);
+              if Assigned(Score) then
+              begin
+                S := Score();
+                if S > Best then
+                begin
+                  Best := S;
+                  Result := Path;
+                end;
+              end;
+            finally
+              VarLib.Free;
+            end;
+        end;
+      until FindNext(SR) <> 0;
+    finally
+      SysUtils.FindClose(SR);
+    end;
+  // no variant fits (or there is none): the plain library
+  if (Result = '') and FileExists(Dir + GGML_BACKEND_PREFIX + AName + GGML_BACKEND_EXT) then
+    Result := Dir + GGML_BACKEND_PREFIX + AName + GGML_BACKEND_EXT;
+end;
+
+procedure TWhisperLib.TouchBackendDevices(AReg: PGgmlBackendReg);
+var
+  I, N, GpuCount: Integer;
+  Dev: PGgmlBackendDev;
+  D: TWhisperDevice;
+begin
+  if not Assigned(FGgmlFlat.ggml_backend_dev_count) or not Assigned(FGgmlFlat.ggml_backend_dev_get) or
+    not Assigned(FGgmlFlat.ggml_backend_dev_name) or not Assigned(FGgmlFlat.ggml_backend_dev_backend_reg) then
+    Exit;
+  N := Integer(FGgmlFlat.ggml_backend_dev_count());
+  GpuCount := 0;
+  for I := 0 to N - 1 do
+  begin
+    Dev := FGgmlFlat.ggml_backend_dev_get(NativeUInt(I));
+    if (Dev <> nil) and (FGgmlFlat.ggml_backend_dev_backend_reg(Dev) = AReg) then
+    begin
+      // name, description and memory: what Devices asks of it later
+      D := ReadDevice(I, Dev, GpuCount);
+      if D.Name = '' then
+        FLoadLog.Add('A device without a name');
+    end;
+  end;
+end;
+
+function TWhisperLib.LoadBackendsOneByOne(const AFolder: string): Boolean;
+var
+  Guard: TStringList;
+  I, P: Integer;
+  Name, Dir, Base, Path, Value, LeftAt, Stamp, Line: string;
+  U: UTF8String;
+  Reg: PGgmlBackendReg;
+  GuardFailed: Boolean;
+
+  { Writes the guard file (nothing when no guard file is set). }
+  procedure SaveGuard;
+  begin
+    if (GBackendGuardFile = '') or GuardFailed then
+      Exit;
+    if (Guard.Count = 0) and not FileExists(GBackendGuardFile) then
+      Exit;
+    try
+      Guard.SaveToFile(GBackendGuardFile);
+    except
+      on E: Exception do
+      begin
+        GuardFailed := True;
+        FLoadLog.Add('Backend guard: ' + GBackendGuardFile + ' cannot be written (' + E.Message +
+          ') - a backend that ends the program is not remembered');
+      end;
+    end;
+  end;
+
+  { Notes a backend as one to leave out from now on. }
+  procedure Remember(const AName: string);
+  begin
+    Guard.Values[GUARD_SKIP + AName] := FormatDateTime('yyyy-mm-dd hh:nn', Now) + '|' +
+      BackendFileStamp(Dir + GGML_BACKEND_PREFIX + AName + GGML_BACKEND_EXT);
+  end;
+
+  { A line about a backend left out: for LoadLog and BackendsLeftOut. }
+  procedure Say(const AText: string);
+  begin
+    FBackendsLeftOut.Add(AText);
+    FLoadLog.Add(AText);
+  end;
+
+begin
+  Result := False;
+  GuardFailed := False;
+  Dir := IncludeTrailingPathDelimiter(AFolder);
+  Guard := TStringList.Create;
+  try
+    if (GBackendGuardFile <> '') and FileExists(GBackendGuardFile) then
+      try
+        Guard.LoadFromFile(GBackendGuardFile);
+      except
+        Guard.Clear;
+      end;
+    // "loading" still there: the last start did not get past that backend
+    Name := Guard.Values[GUARD_LOADING];
+    if Name <> '' then
+    begin
+      Guard.Values[GUARD_LOADING] := '';
+      Remember(Name);
+      FLoadLog.Add(Format('Backend %s: the program ended while it was being loaded at the last start',
+        [BackendTitle(Name)]));
+      SaveGuard;
+    end;
+    for I := Low(GGML_BACKEND_NAMES) to High(GGML_BACKEND_NAMES) do
+    begin
+      Name := GGML_BACKEND_NAMES[I];
+      if not BackendPresent(AFolder, Name) then
+        Continue;
+      Base := Dir + GGML_BACKEND_PREFIX + Name + GGML_BACKEND_EXT;
+      Value := Guard.Values[GUARD_SKIP + Name];
+      if Value <> '' then
+      begin
+        P := Pos('|', Value);
+        LeftAt := Copy(Value, 1, P - 1);
+        Stamp := Copy(Value, P + 1, MaxInt);
+        if Stamp = BackendFileStamp(Base) then
+        begin
+          Result := True;
+          Say(Format('%s is left out: it ended the program when it was loaded (%s) - the graphics driver ' +
+            'offers it, this machine cannot run it. The other devices are used. It is tried again when its ' +
+            'file changes, or when %s is deleted.', [BackendTitle(Name), LeftAt, GBackendGuardFile]));
+          Continue;
+        end;
+        Guard.Values[GUARD_SKIP + Name] := '';
+        FLoadLog.Add(Format('Backend %s: its file has changed since it was left out (%s) - tried again',
+          [BackendTitle(Name), LeftAt]));
+      end;
+      // on file BEFORE the library is touched: a library that ends the
+      // process leaves its name there
+      Guard.Values[GUARD_LOADING] := Name;
+      SaveGuard;
+      Reg := nil;
+      try
+        Path := BestBackendFile(AFolder, Name);
+        if Path <> '' then
+        begin
+          U := UTF8String(Path);
+          Reg := FGgmlFlat.ggml_backend_load(PAnsiChar(U));
+          if Reg <> nil then
+            TouchBackendDevices(Reg);
+        end;
+      except
+        on E: Exception do
+        begin
+          // an error the program survives (an access violation in the
+          // library): out of ggml's registry, and not tried again
+          Result := True;
+          Line := Format('%s is left out: loading it failed (%s: %s). The other devices are used. It is ' +
+            'tried again when its file changes, or when %s is deleted.',
+            [BackendTitle(Name), E.ClassName, E.Message, GBackendGuardFile]);
+          if GBackendGuardFile = '' then
+            Line := Format('%s is left out: loading it failed (%s: %s). The other devices are used.',
+              [BackendTitle(Name), E.ClassName, E.Message]);
+          Say(Line);
+          Remember(Name);
+          if (Reg <> nil) and Assigned(FGgmlFlat.ggml_backend_unload) then
+            try
+              FGgmlFlat.ggml_backend_unload(Reg);
+            except
+              on E2: Exception do
+                FLoadLog.Add('Backend ' + BackendTitle(Name) + ': not unloaded (' + E2.Message + ')');
+            end;
+        end;
+      end;
+    end;
+    Guard.Values[GUARD_LOADING] := '';
+    SaveGuard;
+  finally
+    Guard.Free;
+  end;
+end;
+
 procedure TWhisperLib.LoadBackends(const AFolder: string);
 type
   TSetDllDirectoryW = function(lpPathName: PWideChar): LongBool; stdcall;
 var
   M: TWhisperFPUMask;
   U: UTF8String;
+  LeftOut: Boolean;
   {$ifdef MSWINDOWS}
   Kernel: TWhisperDynLib;
   SetDllDirectoryW: TSetDllDirectoryW;
@@ -933,8 +1272,19 @@ begin
     {$endif}
       if AFolder <> '' then
       begin
-        U := UTF8String(ExcludeTrailingPathDelimiter(AFolder));
-        FGgmlFlat.ggml_backend_load_all_from_path(PAnsiChar(U));
+        // one at a time, each named in the guard file first: a backend
+        // that ends the program is known at the next start and left out
+        LeftOut := False;
+        if Assigned(FGgmlFlat.ggml_backend_load) then
+          LeftOut := LoadBackendsOneByOne(AFolder);
+        // then ggml's own pass, for whatever the list above does not know
+        // (a backend already registered is not registered twice) - but
+        // not when one is left out: ggml would load that one too
+        if not LeftOut then
+        begin
+          U := UTF8String(ExcludeTrailingPathDelimiter(AFolder));
+          FGgmlFlat.ggml_backend_load_all_from_path(PAnsiChar(U));
+        end;
         FLoadLog.Add('Loaded backends from ' + AFolder);
       end
       else

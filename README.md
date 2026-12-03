@@ -45,8 +45,20 @@ backend is its own library, and ggml loads them at run time.
 - **Missing runtimes:** a backend whose runtime is missing (no NVIDIA driver,
   no CUDA DLLs) is simply skipped.
 - **Who loads them:** whisper.cpp never loads backends itself. Right after
-  loading the libraries, `TWhisperLib.Load` calls
-  `ggml_backend_load_all_from_path(<library folder>)`.
+  loading the libraries, `TWhisperLib.Load` loads each backend library of
+  the library folder with `ggml_backend_load`, in ggml's order, then calls
+  `ggml_backend_load_all_from_path(<library folder>)` for anything else.
+- **A backend that ends the program:** a backend's library can end the
+  whole process while it loads - AMD's graphics driver for Windows brings
+  HIP's runtime to GPUs HIP cannot run on (ROG Ally). Call
+  `WhisperSetBackendGuard(<a file beside your settings>)` before
+  `TWhisperLib.Load`: each backend's name is written there before its
+  library is touched, so the next start knows which one it was, leaves it
+  out and says so in `TWhisperLib.BackendsLeftOut` (show those lines to
+  the user). The program ends once, not at every start. The backend is
+  tried again when its file changes or the guard file is deleted (do that
+  after a driver update). An error the program survives leaves the
+  backend out without ending anything.
 - **Windows DLL search:** while that runs, the library folder is on the DLL
   search path, so `cudart64_*.dll`, `hipblas.dll` and the like are found next
   to the backends.

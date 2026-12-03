@@ -216,6 +216,53 @@ NOT done here (needs the owner's Linux box): GPU backends (Vulkan / HIP /
 CUDA), Delphi Linux64 builds (WhisperConsole, WhisperDemo, EpubBuilder,
 EpubReader through PAServer), real speech with a real model, sound.
 
+## Backend guard (TWhisper-34, on top of TWhisper-33)
+Owner 2026-11-25 16:35 (Epubunum's session 16): "Ally now has Windows
+as well. It has an AMD chip but no HIP. It appears to have tried
+loading the hip driver and crashed on several attampts. Renaming
+ggml-hip.dll got it working but the driver should not case the app to
+crash"; of two ways offered, "Yes do (1)". NOT COMPILED (no Delphi, no
+FPC here; pasdoc_check, project_check: 0 problems). Files:
+lib/Whisper.API.pas, demos/WhisperConsole/WhisperConsole.dpr
+(CONSOLE_DELIVERY 34), README.md, HIP.md, CLAUDE.md. Goes with
+EpubUnum zip 311 (which needs this one).
+- WHY IT LOADS ON AN ALLY: on Windows amdhip64_7.dll comes with AMD's
+  graphics driver, so ggml-hip.dll finds its runtime on every AMD GPU;
+  the Z1 Extreme is gfx1103, not a HIP target. WHERE IT ENDED IS NOT
+  KNOWN (no log seen): loading, listing the devices, or their memory.
+- LoadBackends no longer hands the folder to
+  ggml_backend_load_all_from_path alone. LoadBackendsOneByOne: for
+  each name of GGML_BACKEND_NAMES (ggml's own order, read from
+  ggml-backend-reg.cpp of whisper.cpp 1.9.6 - CHECK THE LIST WITH
+  EVERY NEW whisper.cpp: it is the order of the devices) whose library
+  is in the folder: the guard file gets "loading=<name>", then
+  BestBackendFile (the variants' ggml_backend_score, as
+  ggml_backend_load_best), ggml_backend_load, TouchBackendDevices (name,
+  description, memory of its devices). At the end "loading" is taken
+  out. Then ggml_backend_load_all_from_path as before - register_backend
+  does not register a backend twice (read) - UNLESS a backend was left
+  out (ggml would load it).
+- A START THAT FINDS "loading=<name>": that backend becomes
+  "skip.<name>=<when>|<its file's time>", is not loaded, and
+  TWhisperLib.BackendsLeftOut has a sentence for the person. Tried
+  again when the file's time differs or the guard file is deleted.
+- An exception the program survives (try / except round each backend):
+  left out the same way, ggml_backend_unload (new in TWhisperGgmlFlat)
+  takes it out of the registry.
+- WhisperSetBackendGuard(file) BEFORE TWhisperLib.Load; '' (the
+  default) = no file: one at a time and the try / except only.
+  WhisperConsole sets none.
+- THE GUARD FILE IS NEVER DELETED by the unit (SysUtils.DeleteFile's
+  inline body gives H2443 without Winapi.Windows): once made it stays,
+  empty when all is well.
+- NOT DONE (offered as part 2, owner chose 1): trying a backend in a
+  child process first, so that the program never ends at all.
+- TO SEE ON THE ALLY: ggml-hip.dll renamed back -> one start ends, the
+  next says "AMD ROCm (ggml-hip) is left out ..." and works.
+- Names ggml looks for: Windows ggml-<name>.dll, elsewhere
+  libggml-<name>.so (macOS too). Where the list finds nothing (a build
+  with other names), ggml's own pass loads as before, unguarded.
+
 ## whisper.cpp 1.9.6 (TWhisper-33, on top of 34cbd98 = TWhisper-32)
 Owner 2026-11-24 (Epubunum's session 15): "whisper 1.9.6 just came
 out"; 34cbd98 carries the tag 1.9.5 (as whisper-dev's 2071815 does) -
@@ -477,7 +524,7 @@ speed never picks the model on its own (accuracy).
   even after a push. A corrected zip gets the NEXT number, never the old
   name; say which number it replaces. Every delivery says what it goes on
   top of: a zip number, or a commit when nothing is pending. Last number
-  used: 33. Bump CONSOLE_DELIVERY in WhisperConsole.dpr to the zip's
+  used: 34. Bump CONSOLE_DELIVERY in WhisperConsole.dpr to the zip's
   number in every zip that changes lib/ or the console (its first log
   line says which build made a log - owner was losing track, 20:26).
 - When the owner says a push is done: clone or fetch into a SEPARATE scratch
