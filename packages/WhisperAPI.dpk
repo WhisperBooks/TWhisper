@@ -42,6 +42,7 @@ contains
   Whisper.Align in '..\lib\Whisper.Align.pas',
   Whisper.Core in '..\lib\Whisper.Core.pas',
   Whisper.AudioSet in '..\lib\Whisper.AudioSet.pas',
+  Whisper.Capture in '..\lib\Whisper.Capture.pas',
   Whisper.Components in '..\lib\Whisper.Components.pas';
 
 end.

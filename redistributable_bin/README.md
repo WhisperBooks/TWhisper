@@ -9,6 +9,8 @@ tracked (see .gitignore).
   backend DLLs and their runtimes).
 - Linux: libwhisper.so*, libggml.so*, libggml-base.so*, libggml-cpu.so*.
 - macOS: libwhisper*.dylib, libggml*.dylib (build with an @loader_path rpath).
+- For the microphone (Whisper.Capture, WhisperConsole --listen): whispercapture.dll /
+  libwhispercapture.so / libwhispercapture.dylib, built from native/whispercapture.
 
 Models (ggml-*.bin) are not kept here either: download them with whisper.cpp's
 models/download-ggml-model.sh (or .cmd) and point TWhisperAPI.ModelFile at them.

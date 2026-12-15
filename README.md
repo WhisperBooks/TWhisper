@@ -278,8 +278,13 @@ all differ, and text and recording may come from different editions.
   zero-width characters are dropped, Latin accents folded and ligatures
   expanded. Numbers become words: "40" = forty, "1867" = eighteen sixty
   seven, "21st" = twenty first.
-- **Anchors.** Three-token sequences found exactly once in both texts. Only
-  the longest chain that runs in order through both is kept.
+- **Anchors.** Three-token sequences found exactly once in the book and at
+  most three times in the transcript, every place they were heard a
+  candidate. Only the longest chain that runs in order through both is
+  kept, so a passage the recording holds twice (a repeated part, a retake)
+  is anchored at the copy that fits between its neighbours. (Until
+  TWhisper-35 a sequence had to be heard exactly once: a chapter read
+  twice had no anchors and could be left untimed.)
 - **Gaps.** Between anchors, an edit-distance alignment pairs equal or
   similar tokens (Mustapha / Mustafa), and two tokens against one when they
   spell the same ("on to" / "onto").
@@ -347,6 +352,72 @@ again.
 In WhisperConsole: `--align book.txt --align-labels book-labels.txt` (see
 demos/WhisperConsole/README.md).
 
+## Short clips and checking a line
+
+`WhisperTranscribeClip` (Whisper.Core) transcribes up to 30 s - a line of
+a play, a spoken answer, a command - with settings for that: greedy with
+no temperature fallback (the same clip gives the same text), one window,
+nothing carried over from an earlier run, blank and non-speech output
+suppressed. Its two guards are the ones a clip needs: a clip with under
+0.15 s of sound is reported `Silent` without running the model (given
+silence, a model can make words up, the prompt above all), and one under
+1.2 s is padded with silence (whisper.cpp returns nothing for under a
+second). The prompt is for words to expect, never the line being checked.
+
+### Live speech from a microphone
+
+`Whisper.Capture` (TWhisper-37) listens and transcribes each utterance as
+the speaker pauses - Whisper is not a streaming recogniser, so an
+utterance is cut at a pause (0.7 s) and given to `WhisperTranscribeClip`;
+its text comes a moment after the speaker stops.
+
+- `TWhisperCaptureLib` / `TWhisperCapture`: the microphone through the
+  **whispercapture** library (native/whispercapture: a small C wrapper
+  with miniaudio compiled in - public domain or MIT No Attribution - built
+  with CMake, loaded dynamically like whisper.cpp: whispercapture.dll,
+  libwhispercapture.so, libwhispercapture.dylib). 16 kHz mono float, from
+  WASAPI, Core Audio, PulseAudio / ALSA or AAudio.
+- `TWhisperUtteranceDetector`: framework-free, no library - 20 ms frames
+  against the room's noise floor (the quietest frame of the last 3 s), a
+  pre-roll of 300 ms, an end after 0.7 s of quiet, clicks and anything as
+  steady as a fan dropped, nothing longer than 29 s.
+- `TWhisperListener`: a thread doing both; `OnHeard` with each
+  utterance's text (on its thread: a GUI synchronizes). The microphone
+  keeps recording while the model works.
+
+In WhisperConsole: `--mics`, and `<model.bin> en --listen [--mic N]
+[--check-line TEXT]` until Enter. An utterance the detector drops (a
+click, a crisp packet, a fan) comes to `OnDropped` with the reason;
+`OnQuiet` fires once after `QuietSeconds` (3) without speech - when a
+reader has dried.
+
+### Following a script (rehearsal, line learning)
+
+`TWhisperScript` (Whisper.Align, TWhisper-38) reads a play - Project
+Gutenberg's layout (a speaker's name in capitals on its own line, stage
+directions set in or in [ ], ACT / SCENE headings; the contents list and
+the cast before ACT I left out) or typed "NAME: speech" lines, or plain
+paragraphs. `TWhisperScriptFollower.Hear(Text)` finds each utterance near
+where the reading is - a little back, several speeches on, or anywhere
+(Jumped) - by a fitting alignment of what was heard against the script,
+so the reader's place is known without being told: lines skipped or said
+again, words missed or added, `LineDone` when a speech is finished;
+`LineCheck` scores a speech as `WhisperCheckLine` does (heard in several
+utterances too), `NextWords` is what a prompter says, `MoveTo` puts the
+reading at a cue. Framework-free, no model.
+
+In WhisperConsole: `--listen --follow SCRIPT.txt [--part NAME] [--from N]`
+- with `--part` the other parts' speeches are shown as cues (where an app
+would play the original recording), the part's own hidden until said and
+then scored, and after 3 s of quiet the next words are prompted.
+
+`WhisperCheckLine` (Whisper.Align, framework-free, no model) compares an
+expected line with what was heard, the way the aligner compares a book
+with its recording ('40' = 'forty', 'can not' = 'cannot', near spellings
+similar): each word exact, similar or missing, the extra words heard, and
+a score from 0 to 1. In WhisperConsole: `--clip`, `--check-line TEXT`,
+and `--check-line TEXT --heard TEXT` without a model.
+
 ## Using the component
 
 1. Build and install the packages (see below), drop a `TWhisperAPI`
@@ -396,12 +467,14 @@ lib/       framework-free units (Delphi + FPC 3.2.2)
   Whisper.Align         book text <-> transcript words: every book word gets its spoken time
   Whisper.Core          TWhisperModel, TWhisperParams, TWhisperRun, TWhisperBenchmark, text export
   Whisper.AudioSet      a recording in many files (folder, playlist, chapters) on one time line; FFmpeg via TFFMpegAPI
+  Whisper.Capture       the microphone (whispercapture library), utterances cut at pauses, TWhisperListener
   Whisper.Components    TCustomWhisper (lifecycle, worker thread, main-thread events)
 fmx/       Whisper.FMX (TWhisperAPI), Whisper.FMX.Reg (design time)
 packages/  WhisperAPI (runtime, requires rtl and TFFMpegAPI's FFmpegAPI), WhisperAPIFMX (runtime), dclWhisperAPIFMX (design): .dpk + .dproj
 WhisperAPI.groupproj   every project: runtime packages, design package, apps
 demos/     WhisperDemo (FMX), WhisperConsole (console, smoke test): .dpr + .dproj + README.md
 tools/     verify_layout.py, pasdoc_check.py, gen_projects.py, project_check.py
+native/    whispercapture: the C library behind Whisper.Capture (miniaudio inside), CMake
 ```
 
 ## Packages and demos
@@ -529,8 +602,8 @@ WhisperConsole ggml-large-v3-turbo.bin book.wav --labels words.txt --json words.
   `Vad` / `VadModelFile` on a normal run.
 - **Model-loader callbacks, deprecated init functions, grammar helpers:**
   the raw `grammar_rules` field is there.
-- **Microphone capture:** feed captured 16-bit PCM through
-  `WhisperPcm16ToMono` + `WhisperResample`.
+- **Microphone capture on iOS** (no iOS at all, above). Everywhere else:
+  Whisper.Capture (TWhisper-37).
 - **VCL and LCL components:** `TCustomWhisper` is framework-free; a
   `Whisper.VCL` / `Whisper.LCL` unit only needs to publish the properties
   and override `ShowHandlerException`, as in TSteamAPI.

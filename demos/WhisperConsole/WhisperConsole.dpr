@@ -12,6 +12,17 @@
                    [--align-labels FILE] [--timings FILE] [--labels FILE]
                                       (a transcription saved with --json, aligned
                                       again without transcribing: no model needed)
+    WhisperConsole <model.bin> <clip> [language] --clip [--prompt TEXT] [--words]
+    WhisperConsole <model.bin> <clip> [language] --check-line TEXT [--prompt TEXT] [--words]
+                                      (a short clip, at most 30 s: what was heard,
+                                      and with --check-line how well TEXT was said)
+    WhisperConsole --check-line TEXT --heard TEXT
+                                      (the comparison alone: no model needed)
+    WhisperConsole <model.bin> [language] --listen [--mic NAME|N] [--check-line TEXT]
+                   [--prompt TEXT] [--words] [--follow SCRIPT.txt [--part NAME] [--from N]]
+                                      (live: each utterance from the microphone,
+                                      transcribed when the speaker pauses)
+    WhisperConsole --mics             (the microphones: no model needed)
     WhisperConsole --check            (library + layout check, device list)
     WhisperConsole --bench <model.bin> <audio.wav> [language] [--seconds N|all]
                    [--devices CUDA0,Vulkan0] [--runs N] [--threads N] [--also <model2.bin>]...
@@ -77,6 +88,35 @@
            of 3 s or more without words that has sound in it (whisper.cpp
            sometimes ends a 30 s window early and skips the rest) is
            transcribed again and put in place; each one is logged.
+  --clip: transcribe <clip> (one file, at most 30 s) as a short clip:
+           greedy, one window, no temperature fallback; a clip with under
+           0.15 s of sound is reported silent without running the model, one
+           under 1.2 s is padded with silence (whisper.cpp gives nothing for
+           under a second). --prompt here is words to expect (names), not
+           the line itself. --words also times its words.
+  --check-line TEXT: --clip, then compare what was heard with TEXT: each
+           word exact, similar or missing, the words heard beyond it, a score
+           from 0 to 1 (line learning, a spoken answer).
+  --heard TEXT: with --check-line, compare with TEXT instead of a clip.
+  --listen: listen to the microphone until Enter: each utterance (cut at
+           a pause of 0.7 s; at most 29 s) is transcribed as a --clip and
+           printed with its start and length; with --check-line every
+           utterance is compared with TEXT. Needs the whispercapture library
+           (native/whispercapture) next to the program or beside whisper.dll.
+  --mic NAME|N: the microphone (--mics lists them; a number, a name or part
+           of one); default: the system's.
+  --mics: list the microphones and the audio system.
+  --follow SCRIPT.txt: with --listen, follow a reading of a script (a
+           Project Gutenberg play, or "NAME: speech" lines, or plain
+           paragraphs): each utterance is found in the script - its line,
+           lines skipped or said again, a jump - and each line finished is
+           scored, its missed and added words listed. After 3 s of quiet the
+           next words are prompted.
+  --part NAME: with --follow, the part being learned: the other parts'
+           lines are shown as cues (where an app would play them) and the
+           part's own are hidden until said.
+  --from N: with --follow, start at speech N (--follow lists the scenes'
+           first speeches).
   An argument starting with '-' that is not an option above is an error (it
   used to be taken as the language).
 
@@ -104,6 +144,7 @@ uses
   Whisper.Align,
   Whisper.Core,
   Whisper.AudioSet,
+  Whisper.Capture,
   // FFmpeg: DCUs of TFFMpegAPI's runtime package FFmpegAPI (installed separately)
   FFmpeg.API;
 
@@ -116,6 +157,14 @@ type
     { Added to printed segment times (10 ms units): the start of the
       chapter being transcribed. }
     Offset: Int64;
+    { --listen with --check-line: the line each utterance is compared with. }
+    ListenLine: string;
+    { --listen with --words: print each utterance's words. }
+    ListenWords: Boolean;
+    { --follow: the follower (nil without). }
+    Follower: TWhisperScriptFollower;
+    { --part: the part being learned ('' = none). }
+    Part: string;
     { Prints a segment as it arrives. }
     procedure Segment(Sender: TObject; const ASegment: TWhisperSegment);
     { Prints the progress in steps. }
@@ -126,6 +175,21 @@ type
     procedure BenchDevice(Sender: TObject; const AModelFile: string; const ADevice: TWhisperDevice);
     { Prints one benchmark result. }
     procedure BenchResult(Sender: TObject; const AResult: TWhisperBenchmarkResult);
+    { Prints an utterance heard by --listen (the listener's thread). }
+    procedure Heard(Sender: TObject; const AHeard: TWhisperHeard);
+    { Prints that speech started (--listen). }
+    procedure SpeechStart(Sender: TObject; AStartSeconds: Double);
+    { Prints why listening stopped (--listen). }
+    procedure ListenError(Sender: TObject; const AMessage: string);
+    { Prints an utterance the detector dropped (--listen). }
+    procedure Dropped(Sender: TObject; const ADropped: TWhisperDroppedUtterance);
+    { Prompts the next words after a quiet (--follow). }
+    procedure Quiet(Sender: TObject; AQuietSeconds: Double);
+    { Finds what was heard in the script and prints where (--follow). }
+    procedure Follow(const AText: string);
+    { With --part: shows the other parts' lines as cues up to the part's
+      next line (--follow). }
+    procedure CueToPart;
   end;
 
 const
@@ -138,7 +202,7 @@ const
   { The delivery this console comes from (zip number): printed first, so a
     log shows which build made it. Bumped with every zip that changes the
     library or the console. }
-  CONSOLE_DELIVERY = 34;
+  CONSOLE_DELIVERY = 38;
   { Learned habits listed by --align. }
   ALIGN_LEARNED_SHOWN = 20;
   { Marks an interpolated book word in the --align-labels file. }
@@ -454,6 +518,109 @@ begin
   Result := SameText(ExtractFileExt(AFileName), '.wav');
 end;
 
+{ Prints how AHeard says the line AExpected (--check-line). }
+procedure PrintLineCheck(const AExpected, AHeard: string);
+var
+  C: TWhisperLineCheck;
+  I: Integer;
+begin
+  C := WhisperCheckLine(AExpected, AHeard);
+  WriteLn(Format('Line: "%s"', [AExpected]));
+  WriteLn(Format('Heard: "%s"', [AHeard]));
+  WriteLn(Format('Score %.2f: %d exact, %d similar, %d missing, %d extra', [C.Score, C.Exact, C.Similar,
+    C.Missing, Length(C.Extra)]));
+  for I := 0 to High(C.Words) do
+    if C.Matches[I] <> wlmNone then
+      WriteLn(Format('  %-8s %s', [WhisperLineMatchName(C.Matches[I]), C.Words[I]]));
+  for I := 0 to High(C.Extra) do
+    WriteLn(Format('  %-8s %s', ['extra', C.Extra[I]]));
+end;
+
+{ Transcribes a short clip (--clip, --check-line) and prints what was heard;
+  with ALine, how well that line was said. }
+procedure RunClip(AModel: TWhisperModel; const ASamples: TWhisperSamples; const ALanguage, APrompt: string;
+  AWords: Boolean; const ALine: string);
+var
+  Clip: TWhisperClip;
+  I: Integer;
+begin
+  Clip := WhisperTranscribeClip(AModel, ASamples, ALanguage, APrompt, AWords);
+  WriteLn(Format('Clip: %.2f s, %.2f s of sound', [WhisperSamplesSeconds(ASamples), Clip.SoundSeconds]));
+  if Clip.Silent then
+    WriteLn('Silent: nothing to transcribe (the model was not run)')
+  else
+  begin
+    WriteLn(Format('Result %d (%s), language %s, %d ms', [Clip.Transcription.ResultCode,
+      WhisperResultText(Clip.Transcription.ResultCode), Clip.Transcription.LanguageCode,
+      Clip.Transcription.ElapsedMs]));
+    WriteLn(Format('Heard: "%s"', [Clip.Text]));
+    if AWords then
+      for I := 0 to High(Clip.Transcription.Words) do
+        WriteLn(Format('  [%s --> %s] p=%.3f  %s', [WhisperTimeToStr(Clip.Transcription.Words[I].T0),
+          WhisperTimeToStr(Clip.Transcription.Words[I].T1), Clip.Transcription.Words[I].Probability,
+          Clip.Transcription.Words[I].Text]));
+  end;
+  if ALine <> '' then
+    PrintLineCheck(ALine, Clip.Text);
+end;
+
+{ Loads the capture library: from AFolder (beside whisper.dll) first, then
+  next to the program and the system's search path. Prints where from. }
+function LoadCapture(const AFolder: string): TWhisperCaptureLib;
+begin
+  Result := TWhisperCaptureLib.Load(AFolder);
+  WriteLn(Format('Capture library %s (miniaudio %s)', [Result.FileName, Result.MiniaudioVersion]));
+end;
+
+{ Lists the microphones (--mics). }
+procedure ListMics(ALib: TWhisperCaptureLib);
+var
+  Devs: TWhisperCaptureDeviceArray;
+  I: Integer;
+begin
+  Devs := ALib.Devices;
+  WriteLn(Format('Microphones (%s): %d', [ALib.BackendName, Length(Devs)]));
+  for I := 0 to High(Devs) do
+    WriteLn(Format('  %d  %s%s', [Devs[I].Index, Devs[I].Name, IfThen(Devs[I].IsDefault, '  (default)', '')]));
+end;
+
+{ Listens until Enter (--listen): each utterance printed by AHandler. }
+procedure RunListen(AModel: TWhisperModel; ALib: TWhisperCaptureLib; AHandler: TConsoleHandler;
+  const AMic, ALanguage, APrompt: string; AWords: Boolean);
+var
+  Listener: TWhisperListener;
+  Index: Integer;
+begin
+  Index := ALib.FindDevice(AMic);
+  if Index = -2 then
+    raise EWhisperError.CreateFmt('No microphone "%s" (--mics lists them)', [AMic]);
+  Listener := TWhisperListener.Create(AModel, ALib);
+  try
+    Listener.DeviceIndex := Index;
+    Listener.Language := ALanguage;
+    Listener.Prompt := APrompt;
+    Listener.Words := AWords;
+    Listener.OnHeard := AHandler.Heard;
+    Listener.OnSpeechStart := AHandler.SpeechStart;
+    Listener.OnError := AHandler.ListenError;
+    Listener.OnDropped := AHandler.Dropped;
+    Listener.OnQuiet := AHandler.Quiet;
+    Listener.Start;
+    // the rate the audio system hands over (Windows may convert before)
+    WriteLn(Format('Listening (%s, device %s, %d Hz from the audio system) - press Enter to stop',
+      [ALib.BackendName, IfThen(Index < 0, 'default', IntToStr(Index)), Listener.DeviceRate]));
+    AHandler.CueToPart;
+    ReadLn;
+    Listener.Stop;
+    if Listener.Dropped > 0 then
+      WriteLn(Format('WARNING: %.1f s of audio lost (not read in time: the model is too slow for live use)',
+        [Listener.Dropped / WHISPER_SAMPLE_RATE]));
+    WriteLn('Stopped');
+  finally
+    Listener.Free;
+  end;
+end;
+
 procedure TConsoleHandler.Segment(Sender: TObject; const ASegment: TWhisperSegment);
 var
   I: Integer;
@@ -510,6 +677,125 @@ begin
       AResult.ErrorMessage]));
 end;
 
+procedure TConsoleHandler.Heard(Sender: TObject; const AHeard: TWhisperHeard);
+var
+  I: Integer;
+begin
+  WriteLn(Format('[%s] %.1f s%s%s: "%s"', [WhisperTimeToStr(Round(AHeard.Utterance.StartSeconds * 100)),
+    Length(AHeard.Utterance.Samples) / WHISPER_SAMPLE_RATE, IfThen(AHeard.Utterance.Continued, ', goes on', ''),
+    IfThen(AHeard.Utterance.CutOff, ', cut at the limit', ''), AHeard.Clip.Text]));
+  if ListenWords then
+    for I := 0 to High(AHeard.Clip.Transcription.Words) do
+      WriteLn(Format('    [%s --> %s] p=%.3f  %s', [WhisperTimeToStr(AHeard.Clip.Transcription.Words[I].T0),
+        WhisperTimeToStr(AHeard.Clip.Transcription.Words[I].T1), AHeard.Clip.Transcription.Words[I].Probability,
+        AHeard.Clip.Transcription.Words[I].Text]));
+  if ListenLine <> '' then
+    PrintLineCheck(ListenLine, AHeard.Clip.Text);
+  if Follower <> nil then
+    Follow(AHeard.Clip.Text);
+end;
+
+procedure TConsoleHandler.SpeechStart(Sender: TObject; AStartSeconds: Double);
+begin
+  WriteLn(Format('[%s] speech...', [WhisperTimeToStr(Round(AStartSeconds * 100))]));
+end;
+
+procedure TConsoleHandler.ListenError(Sender: TObject; const AMessage: string);
+begin
+  WriteLn(ErrOutput, 'Listening stopped: ', AMessage);
+end;
+
+procedure TConsoleHandler.Dropped(Sender: TObject; const ADropped: TWhisperDroppedUtterance);
+begin
+  if ADropped.Reason = wdrSteady then
+    WriteLn(Format('[%s] dropped: %.1f s as steady as a machine (a fan?)', [WhisperTimeToStr(Round(
+      ADropped.StartSeconds * 100)), ADropped.Seconds]))
+  else
+    WriteLn(Format('[%s] dropped: %.2f s of sound (too short: a click, a rustle?)', [WhisperTimeToStr(Round(
+      ADropped.StartSeconds * 100)), ADropped.SpeechSeconds]));
+end;
+
+procedure TConsoleHandler.Quiet(Sender: TObject; AQuietSeconds: Double);
+var
+  Next: string;
+begin
+  if Follower = nil then
+    Exit;
+  Next := Follower.NextWords(4);
+  if Next = '' then
+    Exit;
+  if (Part = '') or Follower.Script.IsPart(Follower.CurrentLine, Part) then
+    WriteLn(Format('  prompt (after %.0f s): "%s ..."', [AQuietSeconds, Next]));
+end;
+
+procedure TConsoleHandler.CueToPart;
+var
+  L: Integer;
+begin
+  if (Follower = nil) or (Part = '') then
+    Exit;
+  L := Follower.CurrentLine;
+  while (L < Length(Follower.Script.Lines)) and not Follower.Script.IsPart(L, Part) do
+  begin
+    WriteLn(Format('  cue %d %s: %s', [L, Follower.Script.Lines[L].Speaker, Follower.Script.Lines[L].Text]));
+    Inc(L);
+  end;
+  Follower.MoveTo(L);
+  if L < Length(Follower.Script.Lines) then
+    WriteLn(Format('  >> %d %s: your line (%d words)', [L, Follower.Script.Lines[L].Speaker,
+      Length(Follower.Script.Lines[L].Words)]))
+  else
+    WriteLn('  (the end of the script)');
+end;
+
+procedure TConsoleHandler.Follow(const AText: string);
+var
+  R: TWhisperFollow;
+  C: TWhisperLineCheck;
+  I: Integer;
+  Missed, Line, Skipped: string;
+begin
+  R := Follower.Hear(AText);
+  if not R.Found then
+  begin
+    WriteLn(Format('  not in the script near speech %d', [Follower.CurrentLine]));
+    Exit;
+  end;
+  Line := Format('  speech %d', [R.FirstLine]);
+  if R.LastLine <> R.FirstLine then
+    Line := Line + Format('-%d', [R.LastLine]);
+  Line := Line + ' ' + Follower.Script.Lines[R.LastLine].Speaker;
+  if R.Jumped then
+    Line := Line + ', JUMPED there';
+  // speeches passed over (with --part: only the part's own; the others
+  // are cues)
+  Skipped := '';
+  for I := R.SkippedFirstLine to R.SkippedLastLine do
+    if (I >= 0) and ((Part = '') or Follower.Script.IsPart(I, Part)) then
+      Skipped := Skipped + ' ' + IntToStr(I);
+  if Skipped <> '' then
+    Line := Line + ', SKIPPED speech(es)' + Skipped;
+  if not R.LineDone then
+    Line := Line + ' (goes on)';
+  WriteLn(Line);
+  if not R.LineDone then
+    Exit;
+  C := Follower.LineCheck(R.LastLine);
+  Missed := '';
+  for I := 0 to High(C.Words) do
+    if C.Matches[I] = wlmMissing then
+      Missed := Missed + ' ' + C.Words[I]
+    else if C.Matches[I] = wlmSimilar then
+      Missed := Missed + ' (' + C.Words[I] + ')';
+  WriteLn(Format('  score %.2f: %d exact, %d similar, %d missing, %d extra', [C.Score, C.Exact, C.Similar,
+    C.Missing, Length(C.Extra)]));
+  if Missed <> '' then
+    WriteLn('    missed or changed:', Missed);
+  if Length(C.Extra) > 0 then
+    WriteLn('    added: ', string.Join(' ', C.Extra));
+  CueToPart;
+end;
+
 var
   Handler: TConsoleHandler;
   Lib: TWhisperLib;
@@ -548,6 +834,16 @@ var
   NeedFF: Boolean;
   PartTitle: string;
   Part: TWhisperTranscription;
+  ClipMode: Boolean;
+  CheckLine, HeardText: string;
+  HeardGiven: Boolean;
+  Listen, ListMicsOnly: Boolean;
+  MicName: string;
+  CapLib: TWhisperCaptureLib;
+  FollowFile: string;
+  FollowFrom: Integer;
+  Script: TWhisperScript;
+  PartFound: Boolean;
 begin
   ExitCode := 1;
   WriteLn(Format('WhisperConsole, TWhisper delivery %d', [CONSOLE_DELIVERY]));
@@ -555,6 +851,8 @@ begin
   FF := nil;
   AudioIn := nil;
   AudioFiles := nil;
+  CapLib := nil;
+  Script := nil;
   Handler := TConsoleHandler.Create;
   try
     try
@@ -588,6 +886,15 @@ begin
       ModelFile := '';
       AudioFile := '';
       Lang := WHISPER_LANGUAGE_AUTO;
+      ClipMode := False;
+      CheckLine := '';
+      HeardText := '';
+      HeardGiven := False;
+      Listen := False;
+      ListMicsOnly := False;
+      MicName := '';
+      FollowFile := '';
+      FollowFrom := 0;
       I := 1;
       while I <= ParamCount do
       begin
@@ -697,6 +1004,44 @@ begin
           WantWords := True;
           Inc(I);
         end
+        else if Arg = '--clip' then
+          ClipMode := True
+        else if Arg = '--listen' then
+          Listen := True
+        else if Arg = '--mics' then
+          ListMicsOnly := True
+        else if (Arg = '--mic') and (I <= ParamCount) then
+        begin
+          MicName := ParamStr(I);
+          Inc(I);
+        end
+        else if (Arg = '--follow') and (I <= ParamCount) then
+        begin
+          FollowFile := ParamStr(I);
+          Inc(I);
+        end
+        else if (Arg = '--part') and (I <= ParamCount) then
+        begin
+          Handler.Part := ParamStr(I);
+          Inc(I);
+        end
+        else if (Arg = '--from') and (I <= ParamCount) then
+        begin
+          FollowFrom := StrToInt(ParamStr(I));
+          Inc(I);
+        end
+        else if (Arg = '--check-line') and (I <= ParamCount) then
+        begin
+          CheckLine := ParamStr(I);
+          ClipMode := True;
+          Inc(I);
+        end
+        else if (Arg = '--heard') and (I <= ParamCount) then
+        begin
+          HeardText := ParamStr(I);
+          HeardGiven := True;
+          Inc(I);
+        end
         else if (Arg = '--json') and (I <= ParamCount) then
         begin
           JsonFile := ParamStr(I);
@@ -714,6 +1059,60 @@ begin
           AudioFile := Arg
         else
           Lang := Arg;
+      end;
+      if ListMicsOnly then
+      begin
+        // the microphones: no model, no whisper.cpp
+        CapLib := LoadCapture('');
+        ListMics(CapLib);
+        ExitCode := 0;
+        Exit;
+      end;
+      if Listen then
+      begin
+        // <model.bin> [language] --listen: no audio file
+        if (AudioFile <> '') and SameText(Lang, WHISPER_LANGUAGE_AUTO) then
+          Lang := AudioFile;
+        AudioFile := '';
+        // --check-line here grades each utterance; it is not a clip
+        ClipMode := False;
+        Handler.ListenLine := CheckLine;
+        Handler.ListenWords := WantWords;
+        if FollowFile <> '' then
+        begin
+          // the script, before the model: a wrong file fails at once
+          Script := TWhisperScript.Create;
+          Script.LoadFromText(WhisperLoadTextFile(FollowFile));
+          if Length(Script.Lines) = 0 then
+            raise EWhisperError.Create('No speeches in ' + FollowFile);
+          WriteLn(Format('Script %s: %d speeches, %d words; speakers: %s', [FollowFile, Length(Script.Lines),
+            Script.WordCount, string.Join(', ', Script.Speakers)]));
+          for I := 0 to High(Script.Lines) do
+            if (I = 0) or (Script.Lines[I].Section <> Script.Lines[I - 1].Section) then
+              WriteLn(Format('  from %d: %s', [I, Script.Lines[I].Section]));
+          if Handler.Part <> '' then
+          begin
+            PartFound := False;
+            for I := 0 to High(Script.Lines) do
+              if Script.IsPart(I, Handler.Part) then
+                PartFound := True;
+            if not PartFound then
+              raise EWhisperError.CreateFmt('No speeches of %s in %s', [Handler.Part, FollowFile]);
+          end;
+          Handler.Follower := TWhisperScriptFollower.Create(Script);
+          Handler.Follower.MoveTo(FollowFrom);
+        end;
+      end
+      else if FollowFile <> '' then
+        raise EWhisperError.Create('--follow goes with --listen');
+      if HeardGiven then
+      begin
+        // a line against a given text: no model, no whisper.cpp
+        if CheckLine = '' then
+          raise EWhisperError.Create('--heard goes with --check-line');
+        PrintLineCheck(CheckLine, HeardText);
+        ExitCode := 0;
+        Exit;
       end;
       if FromJson <> '' then
       begin
@@ -739,7 +1138,7 @@ begin
         ExitCode := 0;
         Exit;
       end;
-      if not CheckOnly and ((ModelFile = '') or (AudioFile = '')) then
+      if not CheckOnly and ((ModelFile = '') or ((AudioFile = '') and not Listen)) then
       begin
         WriteLn('Usage: WhisperConsole <model.bin> <audio> [language] [--translate] [--device NAME] [--tokens]');
         WriteLn('                      [--words] [--labels FILE] [--json FILE] [--no-dtw] [--no-flash] [--no-context]');
@@ -748,6 +1147,10 @@ begin
         WriteLn('                      [--align-words WORDS.txt] [--timings FILE]');
         WriteLn('       WhisperConsole --from-json FILE [--align BOOK.txt | --align-words WORDS.txt]');
         WriteLn('                      [--align-labels FILE] [--timings FILE] [--labels FILE]');
+        WriteLn('       WhisperConsole <model.bin> <clip> [language] --clip | --check-line TEXT [--prompt TEXT] [--words]');
+        WriteLn('       WhisperConsole --check-line TEXT --heard TEXT');
+        WriteLn('       WhisperConsole <model.bin> [language] --listen [--mic NAME|N] [--check-line TEXT] [--prompt TEXT]');
+        WriteLn('       WhisperConsole --mics');
         WriteLn('       WhisperConsole --check');
         WriteLn('       WhisperConsole --bench <model.bin> <audio.wav> [language] [--seconds N|all] [--devices A,B]');
         WriteLn('                      [--runs N] [--threads N] [--also <model2.bin>]...');
@@ -775,7 +1178,7 @@ begin
         WriteLn(Format('  %s  (whisper gpu_device %d)', [WhisperDeviceText(Devs[I]), Devs[I].GpuIndex]));
       if not LayoutOk then
         Exit;
-      if not CheckOnly then
+      if not CheckOnly and not Listen then
       begin
         // a file, a folder of files or a playlist
         AudioFiles := WhisperListAudioFiles(AudioFile);
@@ -900,6 +1303,14 @@ begin
       try
         WriteLn(Format('Model %s on %s: %s', [ModelFile, IfThen(DeviceName = '', 'the default device',
           DeviceName), Model.Description]));
+        if Listen then
+        begin
+          // live: the capture library beside whisper.dll, or next to the program
+          CapLib := LoadCapture(Lib.LibraryFolder);
+          RunListen(Model, CapLib, Handler, MicName, Lang, Prompt, WantWords);
+          ExitCode := 0;
+          Exit;
+        end;
         Samples := nil;
         if AudioIn = nil then
         begin
@@ -909,6 +1320,20 @@ begin
           WriteLn(Format('Audio %s: %d channel(s), %d Hz, %d bits, %d frames -> %d samples (%.2f s), read in %d ms',
             [AudioFiles[0], Info.Channels, Info.SampleRate, Info.BitsPerSample, Info.Frames,
              Length(Samples), WhisperSamplesSeconds(Samples), MilliSecondsBetween(Now, ReadStart)]));
+        end;
+        if ClipMode then
+        begin
+          // one short clip: a line, an answer
+          if AudioIn <> nil then
+          begin
+            if Length(AudioIn.Parts) <> 1 then
+              raise EWhisperError.CreateFmt('--clip and --check-line take one file of at most %d s',
+                [WHISPER_CLIP_MAX_SECONDS]);
+            Samples := AudioIn.Read(0);
+          end;
+          RunClip(Model, Samples, Lang, Prompt, WantWords, CheckLine);
+          ExitCode := 0;
+          Exit;
         end;
         Params := TWhisperParams.Create;
         Run := TWhisperRun.Create(Model, Params);
@@ -1024,6 +1449,9 @@ begin
         WriteLn(ErrOutput, E.ClassName, ': ', E.Message);
     end;
   finally
+    Handler.Follower.Free;
+    Script.Free;
+    CapLib.Free;
     AudioIn.Free;
     AudioFiles.Free;
     FF.Free;

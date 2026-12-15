@@ -617,6 +617,51 @@ function WhisperTrimWordSilence(var AResult: TWhisperTranscription; const ASampl
 procedure WhisperInsertTranscription(var ATarget: TWhisperTranscription;
   const APart: TWhisperTranscription; AOffsetSeconds: Double);
 
+const
+  { Longest clip @link(WhisperTranscribeClip) takes: one window of the
+    model. Longer audio: TWhisperRun. }
+  WHISPER_CLIP_MAX_SECONDS = 30;
+
+type
+  { What @link(WhisperTranscribeClip) heard. }
+  TWhisperClip = record
+    { The text heard, on one line ('' = nothing heard, or the clip was
+      silent). }
+    Text: string;
+    { The clip had less than 0.15 s of sound: the model was not run (a
+      model given silence can make words up, the initial prompt above
+      all). }
+    Silent: Boolean;
+    { Seconds of sound in the clip: 20 ms frames with an RMS level of 0.01
+      or more. }
+    SoundSeconds: Double;
+    { The run itself: segments, words when asked for, the language, times,
+      ResultCode / ErrorMessage. Empty when Silent. }
+    Transcription: TWhisperTranscription;
+  end;
+
+{ Transcribes a short clip - a spoken line, an answer, a command, at most
+  WHISPER_CLIP_MAX_SECONDS - in one window, with settings for that
+  (TWhisper-36): greedy, no fallback to higher temperatures (the same clip
+  gives the same text), one segment, no text carried over from an earlier
+  run, blank and non-speech output suppressed. A clip with less than
+  0.15 s of sound is not run at all (Silent). A clip shorter than 1.2 s is
+  padded with silence: whisper.cpp gives nothing for under a second ("Yes,
+  my lord." can be shorter). Waits for other runs on AModel, as
+  TWhisperRun.Execute does. To check a line: @code(WhisperCheckLine) in
+  Whisper.Align with the clip's Text.
+  @param(AModel  The model; a small one (tiny, base) is enough for a line.)
+  @param(ASamples  The clip: mono, 16 kHz.)
+  @param(ALanguage  Its language ('en'; 'auto' or '' = detect).)
+  @param(APrompt  Words to expect - names, unusual words of the scene.
+    NOT the line being checked: given the line, the model leans towards
+    hearing it said right.)
+  @param(AWords  Also time the words (Transcription.Words).)
+  @raises(EWhisperError when ASamples is longer than
+    WHISPER_CLIP_MAX_SECONDS, or as TWhisperRun.Execute raises.) }
+function WhisperTranscribeClip(AModel: TWhisperModel; const ASamples: TWhisperSamples;
+  const ALanguage: string = 'en'; const APrompt: string = ''; AWords: Boolean = False): TWhisperClip;
+
 implementation
 
 uses
@@ -2199,6 +2244,91 @@ begin
         FOnResult(Self, Result[N - 1]);
     end;
   SetLength(Result, N);
+end;
+
+function WhisperTranscribeClip(AModel: TWhisperModel; const ASamples: TWhisperSamples;
+  const ALanguage: string; const APrompt: string; AWords: Boolean): TWhisperClip;
+const
+  { Samples per frame of the sound measure (20 ms). }
+  FRAME = WHISPER_SAMPLE_RATE div 50;
+  { RMS level of a frame with sound (FillGaps' AMinLevel). }
+  MIN_LEVEL = 0.01;
+  { Least sound for a clip to be transcribed, seconds. }
+  MIN_SOUND_SECONDS = 0.15;
+  { A clip shorter than this is padded with silence: whisper.cpp returns
+    nothing for less than one second. }
+  MIN_SECONDS = 1.2;
+var
+  Params: TWhisperParams;
+  Run: TWhisperRun;
+  Padded: TWhisperSamples;
+  I, F, Frames, Loud, Have: Integer;
+  Sum: Double;
+  Text: string;
+begin
+  Result := Default(TWhisperClip);
+  if Length(ASamples) > WHISPER_CLIP_MAX_SECONDS * WHISPER_SAMPLE_RATE then
+    raise EWhisperError.CreateFmt('A clip is at most %d s (this one is %.1f s): use TWhisperRun for longer audio',
+      [WHISPER_CLIP_MAX_SECONDS, Length(ASamples) / WHISPER_SAMPLE_RATE]);
+  // sound in the clip
+  Frames := Length(ASamples) div FRAME;
+  Loud := 0;
+  for F := 0 to Frames - 1 do
+  begin
+    Sum := 0;
+    for I := F * FRAME to F * FRAME + FRAME - 1 do
+      Sum := Sum + Sqr(ASamples[I]);
+    if Sqrt(Sum / FRAME) >= MIN_LEVEL then
+      Inc(Loud);
+  end;
+  Result.SoundSeconds := Loud * FRAME / WHISPER_SAMPLE_RATE;
+  if Result.SoundSeconds < MIN_SOUND_SECONDS then
+  begin
+    Result.Silent := True;
+    Exit;
+  end;
+  // at least MIN_SECONDS long
+  Padded := Copy(ASamples, 0, Length(ASamples));
+  Have := Length(Padded);
+  if Have < Round(MIN_SECONDS * WHISPER_SAMPLE_RATE) then
+  begin
+    SetLength(Padded, Round(MIN_SECONDS * WHISPER_SAMPLE_RATE));
+    for I := Have to High(Padded) do
+      Padded[I] := 0;
+  end;
+  Params := TWhisperParams.Create(wssGreedy);
+  try
+    if Trim(ALanguage) = '' then
+      Params.Language := WHISPER_LANGUAGE_AUTO
+    else
+      Params.Language := ALanguage;
+    Params.InitialPrompt := APrompt;
+    Params.NoContext := True;
+    Params.SingleSegment := True;
+    Params.NoTimestamps := not AWords;
+    Params.TemperatureInc := 0;
+    Params.SuppressBlank := True;
+    Params.SuppressNonSpeech := True;
+    Run := TWhisperRun.Create(AModel, Params);
+    try
+      Run.IncludeWords := AWords;
+      Result.Transcription := Run.Execute(Padded);
+    finally
+      Run.Free;
+    end;
+  finally
+    Params.Free;
+  end;
+  if Result.Transcription.ResultCode <> 0 then
+    Exit;
+  // loops taken out; no echo check against the prompt (a line that is
+  // just a name in the prompt would go)
+  WhisperCleanTranscription(Result.Transcription, '');
+  Text := WhisperSegmentsToText(Result.Transcription.Segments);
+  Text := StringReplace(StringReplace(Text, #13, ' ', [rfReplaceAll]), #10, ' ', [rfReplaceAll]);
+  while Pos('  ', Text) > 0 do
+    Text := StringReplace(Text, '  ', ' ', [rfReplaceAll]);
+  Result.Text := Trim(Text);
 end;
 
 end.

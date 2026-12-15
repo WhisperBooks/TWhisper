@@ -216,6 +216,251 @@ NOT done here (needs the owner's Linux box): GPU backends (Vulkan / HIP /
 CUDA), Delphi Linux64 builds (WhisperConsole, WhisperDemo, EpubBuilder,
 EpubReader through PAServer), real speech with a real model, sound.
 
+## Following a script; drops and quiet reported (TWhisper-38, on top of TWhisper-37)
+
+=====> PACKAGE REBUILD NEEDED <=====
+WhisperAPI -> WhisperAPIFMX -> dclWhisperAPIFMX (lib/Whisper.Align.pas,
+lib/Whisper.Capture.pas: new declarations), then WhisperConsole (and
+EpubBuilder). No .dproj.
+
+Files: lib/Whisper.Align.pas, lib/Whisper.Capture.pas,
+demos/WhisperConsole/WhisperConsole.dpr (CONSOLE_DELIVERY 38),
+demos/WhisperConsole/README.md, README.md, CLAUDE.md.
+
+- TWHISPER-37 ON THE OWNER'S MACHINE (2026-12-14 17:13 - 17:16,
+  Win64 Debug, ggml-medium.en on CUDA0, an RTX 5090 laptop GPU): "worked".
+  WASAPI, default device, "recording at 16000 Hz" (WASAPI can convert
+  before miniaudio: the label now says "from the audio system"). Heard
+  word for word: "I will.", "To be or not to be." and "That is the
+  question." (two utterances: he paused), "Hello world", "Open file". One
+  "speech..." with no text after it: eating crisps - the bag, dropped by
+  the detector, and nothing said: now OnDropped.
+- Whisper.Capture: TWhisperDropReason (wdrTooShort, wdrSteady),
+  TWhisperDroppedUtterance, TWhisperUtteranceDetector.NextDropped;
+  TWhisperListener.OnDropped, OnQuiet + QuietSeconds (3; once per
+  stretch of quiet, counted from the last utterance's end or Start).
+- Whisper.Align: TWhisperScriptLine, TWhisperScript (LoadFromText:
+  Gutenberg plays from the first "ACT I." / "SCENE I." heading - capitals,
+  a number, a stop: the contents list and the cast are skipped; a name in
+  capitals ending '.' / ':' on its own line or before the speech, running
+  to its LAST stop before a lower-case word ("MRS. HALE: I'm"), ':'
+  ending it; never set in; lines set in are stage directions outside a
+  speech and songs inside one; [ ] and '_' removed; no names = paragraphs;
+  Speakers, LineOfWord, IsPart), TWhisperFollow, TWhisperScriptFollower
+  (Hear: a fitting alignment - every heard token against the stretch of
+  script it best fits, a skipped script token or an added heard one
+  costing COST_GAP, a similar pair COST_SIMILAR, a wrong word one gap;
+  window FOLLOW_BACK 40 tokens back, FOLLOW_AHEAD 300 on (or 4x what was
+  heard); good = half the heard tokens and two exact when 3+; else the
+  whole script for 3+ words (Jumped); words marked exact / similar /
+  missing; lines between the reading and the match SKIPPED (not after a
+  jump); LineDone when the match reaches the speech's last word or all
+  but one; MoveTo, CurrentLine, NextWords, LineCheck (marks + the extra
+  words kept per line), Position).
+- WhisperConsole: --follow SCRIPT [--part NAME] [--from N] with --listen;
+  dropped utterances printed with the reason; prompts after 3 s quiet.
+- CHECKED (Linux, FPC 3.2.2, whisper.cpp v1.9.6 CPU, ggml-tiny.en,
+  espeak-ng speech replayed by the test-only capture library):
+  - Gutenberg's Twelfth Night (pg1526.txt): 922 speeches, 18583 words,
+    19 speakers (Gutenberg spells both AGUECHEEK and SIR ANDREW), from
+    ACT I SCENE I; the Clown's song kept; "M.O.A.I." in a set-in line no
+    longer a speaker. A typed script ("MRS. HALE: ...", "MR. HENDERSON.
+    Well", "[He goes out.]") and a poem without names read right.
+  - The follower on text (Act 2 Scene 1): a speech exact 1.00; one said
+    in two parts, a word wrong 0.99; an ad-lib not found, the reading
+    kept; a speech started late scored its missed opening; two speeches
+    skipped reported; a speech said twice found twice; a line from Act 1
+    found as a jump; a single word not searched for everywhere.
+  - REHEARSAL END TO END: --part Sebastian --from 226: Antonio's cue,
+    Sebastian's first speech 0.88 (tiny.en mishearing espeak), the cue,
+    his second speech in two utterances with a 4.5 s stop between -
+    "prompt (after 3 s): Therefore it charges me ..." - scored 0.91 as
+    one speech, then speech 233 said with 231 left out: "SKIPPED
+    speech(es) 231" (Antonio's 232 is a cue, not reported).
+  - The detector's drops: a 60 ms click "too short", a fan "steady"
+    (variation 0.02).
+- NOT RUN: Delphi; a real microphone with --follow.
+- TO SEE (the owner): --listen --follow pg1526.txt --part NAME with a
+  real voice; crisps again (a "dropped" line now).
+
+## Live speech from a microphone (TWhisper-37, on top of TWhisper-36)
+
+=====> PACKAGE REBUILD NEEDED <=====
+WhisperAPI -> WhisperAPIFMX -> dclWhisperAPIFMX (new unit
+lib/Whisper.Capture.pas in WhisperAPI: packages/WhisperAPI.dpk and
+packages/WhisperAPI.dproj changed), then WhisperConsole (and EpubBuilder).
+.dproj in the zip: packages/WhisperAPI.dproj.
+
+Files: lib/Whisper.Capture.pas (new), native/whispercapture/
+(whisper_capture.h, whisper_capture.c, CMakeLists.txt, README.md - new),
+packages/WhisperAPI.dpk, packages/WhisperAPI.dproj, tools/gen_projects.py
+(LIB), demos/WhisperConsole/WhisperConsole.dpr (CONSOLE_DELIVERY 37),
+demos/WhisperConsole/README.md, README.md, redistributable_bin/README.md,
+.gitignore, CLAUDE.md.
+
+- WHY (owner, Epubunum session 2026-12-14 16:19 - 16:26): "Can it do
+  live spoken transcription? How about from prompted text for scripts?";
+  miniaudio chosen for the microphone ("ok" 16:26) over FFmpeg's avdevice
+  (TFFMpegAPI unchanged: it binds avutil / swresample / avcodec /
+  avformat only, and avdevice has no Android microphone).
+- native/whispercapture: whisper_capture.c = miniaudio 0.11.26 (public
+  domain or MIT-0; fetched by CMake FetchContent at MINIAUDIO_TAG, or
+  -DMINIAUDIO_DIR) with decoding / encoding / engine / node graph off,
+  behind 15 flat cdecl functions (wcap_*, WCAP_API_VERSION 1): device list,
+  open (index or -1, rate, buffer seconds) -> mono f32 at that rate into a
+  ma_pcm_rb ring buffer from miniaudio's capture thread, read on one
+  thread, dropped samples counted. NO miniaudio record crosses into
+  Pascal (miniaudio has no ABI between versions, even bug-fix ones).
+  Windows: static C runtime (/MT), the DLL imports KERNEL32 only.
+- lib/Whisper.Capture.pas: TWhisperCaptureLib (Load(AFolder): AFolder,
+  then next to the program / the search path; checks the API version;
+  Devices, FindDevice by number / name / part of a name), TWhisperCapture
+  (Start, Stop, Read, Available, Dropped, DeviceRate),
+  TWhisperUtteranceDetector (framework-free: 20 ms frames; speech = RMS
+  over MinLevel 0.01 and SpeechFactor 4 x the noise floor = the quietest
+  frame of the last 3 s; starts at 3 speech frames of 5 with PreRollMs
+  300 before; ends after EndSilenceMs 700 with TailMs 200; dropped under
+  MinSpeechMs 150 or with levels steadier than MinVariation 0.15 (a fan
+  switched on looked like 3 s of speech until the floor caught up); cut
+  at MaxSeconds 29, the rest Continued), TWhisperListener (a thread:
+  read every 20 ms, detect, WhisperTranscribeClip each utterance,
+  OnHeard / OnSpeechStart / OnError ON ITS THREAD; Stop transcribes what
+  was being said).
+- WhisperConsole: --mics (no model), --listen [--mic NAME|N]
+  [--check-line TEXT] [--prompt] [--words] until Enter; <model.bin>
+  [language] --listen (no audio file). --check-line with --listen grades
+  every utterance.
+- CHECKED (Linux, FPC 3.2.2; whisper.cpp v1.9.6 built here, CPU, with
+  ggml-tiny.en; speech from espeak-ng):
+  - whispercapture built with gcc and through CMake (FetchContent and
+    MINIAUDIO_DIR), cross-built for Windows with MinGW (15 exports,
+    imports KERNEL32 / msvcrt only). With miniaudio's Null backend: 1 s
+    gives 16000 samples; a 2 s buffer left unread drops the rest; a bad
+    index is "Invalid argument". (This workspace has no sound card: ALSA
+    lists a null device that cannot be opened.)
+  - The detector on synthetic audio fed in random chunks: an utterance
+    at 1.0 s reported from 0.74 s (pre-roll) with its tail; a 60 ms click
+    dropped; a 0.3 s pause kept inside one utterance; 35 s without a
+    pause cut at 29 s + 6.4 s continued; a fan louder than MinLevel
+    dropped; speech under MinLevel ignored; speech running at the end
+    kept by Flush.
+  - TWhisperListener with the Null device: Start / Stop, freed while
+    listening, no error, nothing heard in silence.
+  - END TO END: WhisperConsole --listen with a test-only capture library
+    that replays recorded speech in real time: "To be, or not to be..."
+    at 1.0 s and "Yes, my lord." at 5.95 s came out as two utterances
+    (from 0.78 s and 5.68 s), text exact; --check-line "Yes, my lord."
+    scored 0.00 and 1.00.
+  - TWhisper-36 FOR REAL at last: --check-line on the spoken line 1.00
+    (10 exact); "...that is a problem" 0.60 (3 missing, 2 extra); "Yes."
+    of 0.57 s heard (the padding); 2 s of silence: Silent, model not run.
+    tiny.en on two CPU cores: a 3.5 s clip in 0.44 s.
+  - tools/verify_layout.py on a whisper.cpp v1.9.6 clone: 0 error(s); the
+    console's run-time layout check passed too.
+- FOUND: the console under FPC on Linux needs cthreads first in its uses
+  (Runtime error 232 on the listener's thread); the console is a Delphi
+  program, so only the test copy was patched.
+- NOT RUN: Delphi; a real microphone (none here); macOS / Android builds
+  of whispercapture.
+- THE OWNER'S STEPS (Windows): build whispercapture with Visual Studio's
+  CMake (native/whispercapture/README.md), put whispercapture.dll beside
+  whisper.dll, then WhisperConsole --mics and --listen.
+
+## Short clips and checking a line (TWhisper-36, on top of TWhisper-35)
+
+=====> PACKAGE REBUILD NEEDED <=====
+WhisperAPI -> WhisperAPIFMX -> dclWhisperAPIFMX (lib/Whisper.Core.pas,
+lib/Whisper.Align.pas: new declarations), then EpubBuilder (Epubunum)
+and WhisperConsole. No .dproj.
+
+Files: lib/Whisper.Core.pas, lib/Whisper.Align.pas, README.md,
+demos/WhisperConsole/README.md, CLAUDE.md,
+demos/WhisperConsole/WhisperConsole.dpr (CONSOLE_DELIVERY 36).
+
+- WHY (owner, Epubunum session 2026-12-14): drama groups recording
+  rights-free plays, and line learning - an actor says their line, the
+  program says how close it was. "The short clip is something that would
+  have many uses anyway ... may as well do it now." Desktop only for now;
+  the reader (Epubunum) still needs no TWhisper.
+- Whisper.Core: WHISPER_CLIP_MAX_SECONDS (30), TWhisperClip (Text,
+  Silent, SoundSeconds, Transcription), WhisperTranscribeClip(AModel,
+  ASamples, ALanguage = 'en', APrompt = '', AWords = False). Greedy,
+  TemperatureInc 0, SingleSegment, NoContext, NoTimestamps unless AWords,
+  SuppressBlank, SuppressNonSpeech; '' language = auto. Under 0.15 s of
+  sound (20 ms frames, RMS >= 0.01, FillGaps' level) = Silent, the model
+  not run; under 1.2 s padded with zeros; over 30 s raises EWhisperError.
+  WhisperCleanTranscription with NO prompt (an echo check against the
+  prompt would drop a line that is only a name the prompt holds).
+- Whisper.Align: TWhisperLineMatch (none / exact / similar / missing),
+  TWhisperLineCheck (Words, Matches, Extra, Exact, Similar, Missing,
+  Score), WhisperCheckLine(AExpected, AHeard), WhisperLineMatchName.
+  Tokens as AlignPass makes them, one AlignGap over the whole line. A
+  word is exact when all its tokens pair exactly, similar when some pair,
+  missing when none; punctuation-only words are wlmNone and not counted.
+  Score = (Exact + Similar / 2 - 0.25 per extra word) / words to hear,
+  never below 0. A line is small; one over MAX_GAP_CELLS against what was
+  heard (about 2000 words each) would get no pairs.
+- WhisperConsole: --clip, --check-line TEXT (implies --clip), --heard
+  TEXT (with --check-line: the comparison alone, no model, no
+  whisper.cpp). A clip that is not a WAV goes through FFmpeg and must be
+  one part.
+- CHECKED (FPC 3.2.2 on Linux, test programs outside the repository):
+  WhisperCheckLine - word perfect 1.00; 'the' heard as 'a' 0.88 (missing
+  + extra); two words dropped 0.71; 'Uh' and 'good' added 0.83 (extra);
+  '40' / 'forty' 1.00; 'Mustapha' / 'Mustafa' similar; 'can not' /
+  'cannot' 1.00; '--' and quotes not counted; nothing heard 0; another
+  sentence 0. Whisper.Core compiles with FPC; WhisperTranscribeClip on
+  1 s of silence returns Silent without touching the model (nil), 31 s
+  is refused. The console compiled with FPC against stand-ins for FFmpeg
+  and Whisper.AudioSet; --check-line with --heard prints as above.
+- NOT RUN: a real clip through whisper.cpp (no library or model here);
+  Delphi; verify_layout.py (no record or binding changed).
+
+## Anchors from a passage heard twice (TWhisper-35, on top of 7a10017)
+
+=====> PACKAGE REBUILD NEEDED <=====
+WhisperAPI -> WhisperAPIFMX -> dclWhisperAPIFMX (lib/Whisper.Align.pas),
+then EpubBuilder (Epubunum) and WhisperConsole. No .dproj.
+
+Files: lib/Whisper.Align.pas, README.md, CLAUDE.md,
+demos/WhisperConsole/WhisperConsole.dpr (CONSOLE_DELIVERY 35).
+
+- FOUND (Epubunum session, 2026-12-14 13:22 - 13:36): War and Peace
+  (LibriVox, one reader's four volumes; Gutenberg 2600) built by
+  EpubBuilder 0.0.792 started at Book 1 Chapter 2 in the reader. The
+  recording holds Book 1 Chapter 1 TWICE (its parts 1 and 29, both "01 -
+  Book 01 Chapter 01", 871 s, 2079 words - the second file of Volume 1
+  begins with it again). Every trigram of the chapter was then heard
+  twice, none was an anchor (FindAnchors wanted once in the book AND once
+  in the transcript), the first anchor fell in Chapter 2, and the gap
+  before it - Gutenberg's header, the contents and Chapter 1, about 3100
+  book tokens, against the 2200 heard - was over MAX_GAP_CELLS (4 M), so
+  AlignGap aligned none of it: Chapter 1 untimed both times, counted as
+  front matter ("2971 words of the book, 2111 words heard" before the
+  first match) - the verdict still "very good". Pride and Prejudice's
+  report (sections read twice, several thousand words "read, not in the
+  text") looks like the same cause in the middle of a book, where a
+  repeated chapter's gap is interpolated over both copies.
+- NOW: a book trigram (still once in the book) heard at most
+  ANCHOR_HEARD_MAX (3) times in the transcript is a candidate at every
+  place heard (GramsUpTo replaces UniqueGrams); SortPairs orders by book
+  token then by transcript token DESCENDING, so the longest increasing
+  chain takes at most one candidate per book token - the copy that fits
+  between its neighbours (the first, for a chapter repeated later).
+- CHECKED (FPC 3.2.2 on Linux, a test program outside the repository):
+  a synthetic book (1000 words of front matter, chapters of 2100 / 1500
+  random words) - before: Chapter 1 read again after Chapter 5 gave 2 of
+  2100 words timed; Chapter 4 read twice in a row 4 of 1500 exact (the
+  rest interpolated over both copies). After: 2100 / 2100 and 1500 / 1500
+  exact, at the first copy; a book read once in order the same before and
+  after. Noisy narration (60 000 words, small vocabularies so trigrams
+  repeat; 3 % misheard, 1 % dropped, 1 % extra, retakes, phrases read
+  early): identical figures before and after, nothing timed backwards;
+  13 % slower (1.05 s -> 1.2 s for four such books).
+- NOT RUN: verify_layout.py (no whisper.cpp here; no record or binding
+  changed); Delphi. A rebuild of a book whose transcript.json is kept
+  only re-aligns (minutes).
+
 ## Backend guard (TWhisper-34, on top of TWhisper-33)
 Owner 2026-11-25 16:35 (Epubunum's session 16): "Ally now has Windows
 as well. It has an AMD chip but no HIP. It appears to have tried
@@ -524,7 +769,7 @@ speed never picks the model on its own (accuracy).
   even after a push. A corrected zip gets the NEXT number, never the old
   name; say which number it replaces. Every delivery says what it goes on
   top of: a zip number, or a commit when nothing is pending. Last number
-  used: 34. Bump CONSOLE_DELIVERY in WhisperConsole.dpr to the zip's
+  used: 38. Bump CONSOLE_DELIVERY in WhisperConsole.dpr to the zip's
   number in every zip that changes lib/ or the console (its first log
   line says which build made a log - owner was losing track, 20:26).
 - When the owner says a push is done: clone or fetch into a SEPARATE scratch

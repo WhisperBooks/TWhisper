@@ -95,6 +95,59 @@ proof-listener for LibriVox recordings.
 .\WhisperConsole ggml-medium.en.bin aladdin.wav --align aladdin.txt --align-labels aladdin-book.txt
 ```
 
+## Short clips and checking a line
+
+A clip of up to 30 s - a line of a play, a spoken answer - transcribed
+with settings for that (one window, greedy, the same text every time):
+
+```
+.\WhisperConsole ggml-base.en.bin line.wav en --clip
+.\WhisperConsole ggml-base.en.bin line.wav en --check-line "To be, or not to be: that is the question."
+```
+
+`--check-line` also says how well the line was said: each word exact,
+similar or missing, the words heard beyond it, and a score from 0 to 1.
+A clip with almost no sound (under 0.15 s) is reported silent without
+running the model; one under 1.2 s is padded with silence. `--prompt`
+gives names or unusual words to expect - never the line itself, or the
+model leans towards hearing it said right. A small model is enough.
+To try the comparison alone, without a model:
+
+```
+.\WhisperConsole --check-line "Yes, my lord." --heard "yes my good lord"
+```
+
+## Listening (live, from the microphone)
+
+Needs `whispercapture.dll` (built from native/whispercapture) next to the
+program or beside whisper.dll.
+
+```
+.\WhisperConsole --mics
+.\WhisperConsole ggml-base.en.bin en --listen
+.\WhisperConsole ggml-base.en.bin en --listen --mic 1 --check-line "Yes, my lord."
+```
+
+Each utterance is printed when the speaker pauses (0.7 s), with where it
+started; `--check-line` compares every one with the line. Enter stops.
+Something too short or too steady to be speech is reported as dropped.
+
+Rehearsing a part (Gutenberg's plain-text play, e.g. Twelfth Night,
+https://www.gutenberg.org/cache/epub/1526/pg1526.txt):
+
+```
+.\WhisperConsole ggml-medium.en.bin en --listen --follow pg1526.txt --part Viola
+.\WhisperConsole ggml-medium.en.bin en --listen --follow pg1526.txt --part Sebastian --from 226
+```
+
+The other parts' speeches appear as cues, yours as ">> your line"; each
+speech you finish is scored with the words missed, changed and added; a
+skipped speech or a jump is said; stop for 3 s and the next words are
+prompted. Without `--part` it follows whoever reads. `--follow` alone
+lists the scenes and the speech each starts at (for `--from`).
+A warning at the end means audio was lost: the model was too slow to keep
+up (choose a smaller one, or the GPU).
+
 ## Syncing an EPUB (with EpubUnum's EpubConsole)
 
 Three steps, joined by plain files - TWhisper and EpubUnum stay separate:

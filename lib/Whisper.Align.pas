@@ -25,10 +25,16 @@
       ligatures expanded). Numbers become words ('40' = 'forty', '1867' =
       'eighteen sixty seven', '3rd' = 'third'), so one word can give several
       tokens.)
-    @item(Anchors: token trigrams that occur exactly once in the book AND
-      once in the transcript; of them the longest chain that runs forward
-      in both (longest increasing subsequence) is kept, so a repeated or
-      misplaced phrase cannot pull the alignment out of order.)
+    @item(Anchors: token trigrams that occur exactly once in the book and
+      at most @link(ANCHOR_HEARD_MAX) times in the transcript (each place
+      it was heard a candidate); of them the longest chain that runs
+      forward in both (longest increasing subsequence) is kept, so a
+      repeated or misplaced phrase cannot pull the alignment out of order.
+      A passage the recording holds twice (War and Peace's LibriVox
+      Volume 1: Book 1 Chapter 1 again before Book 2) is anchored at the
+      copy that fits between its neighbours; when a trigram had to be heard
+      once, such a chapter had no anchor at all and was left untimed
+      (TWhisper-35).)
     @item(Between anchors an edit-distance alignment pairs tokens: equal,
       similar (at least half the letters in common), or two against one
       when they spell the same ('on to' = 'onto', 'can not' = 'cannot').
@@ -57,7 +63,10 @@
 
   Tested on Aladdin (Gutenberg #57, 5261 story words; owner's medium.en
   DTW words): see the README. A 166 000-word book aligns in about a
-  second. *)
+  second.
+
+  The same comparison checks one spoken line (@link(WhisperCheckLine)):
+  line learning, a spoken answer (TWhisper-36). *)
 unit Whisper.Align;
 
 {$I Whisper.inc}
@@ -184,6 +193,182 @@ type
   { Stretches, in book order. }
   TWhisperAlignRegionArray = array of TWhisperAlignRegion;
 
+  { How a word of an expected line was heard (@link(WhisperCheckLine)). }
+  TWhisperLineMatch = (
+    { Punctuation only ('--', a lone quote): nothing to hear, not counted. }
+    wlmNone,
+    { Heard as written (numbers and spellings compared as the aligner
+      compares them: '40' = 'forty', 'can not' = 'cannot'). }
+    wlmExact,
+    { Heard a little differently: at least half the letters in common
+      ('Mustafa' for 'Mustapha'), or only some of a word's parts. }
+    wlmSimilar,
+    { Not heard. }
+    wlmMissing);
+  { One match per word of the line. }
+  TWhisperLineMatchArray = array of TWhisperLineMatch;
+
+  { An expected line compared with what was heard: line learning, a spoken
+    answer, a sentence read back (TWhisper-36). }
+  TWhisperLineCheck = record
+    { The line's words (@link(WhisperSplitText) of the expected text). }
+    Words: TWhisperStringArray;
+    { How each of Words was heard. }
+    Matches: TWhisperLineMatchArray;
+    { Words heard that the line does not have, in the order heard. }
+    Extra: TWhisperStringArray;
+    { Words of the line heard as written. }
+    Exact: Integer;
+    { Words of the line heard a little differently. }
+    Similar: Integer;
+    { Words of the line not heard. }
+    Missing: Integer;
+    { 0..1: (Exact + Similar / 2) / the words that can be heard, less a
+      quarter of a word for each extra word (never below 0); 0 for a line
+      with no words to hear. }
+    Score: Double;
+  end;
+
+  { One speech of a script - its speaker's words up to the next speaker,
+    or one paragraph of a text with no speakers (TWhisper-38). }
+  TWhisperScriptLine = record
+    { Who speaks it, as the script writes the name ('SIR TOBY'); '' in a
+      text with no speakers. }
+    Speaker: string;
+    { What is spoken, stage directions in [ ] taken out, on one line. }
+    Text: string;
+    { Its words (@link(WhisperSplitText) of Text). }
+    Words: TWhisperStringArray;
+    { Index of its first word among all the script's words. }
+    FirstWord: Integer;
+    { The last ACT / SCENE heading before it ('' when none). }
+    Section: string;
+  end;
+  { The speeches, in order. }
+  TWhisperScriptLineArray = array of TWhisperScriptLine;
+
+  { A play's (or any text's) speeches, for @link(TWhisperScriptFollower).
+    @link(LoadFromText) reads the layout of Project Gutenberg's plays and
+    of a typed script:
+    @unorderedList(
+      @item(a speaker's name in capitals on its own line, ending with '.'
+        or ':' ("SIR TOBY."), the speech on the lines after it up to a
+        blank line or the next name; or the name and the speech on one line
+        ("OLIVIA. Make me a willow cabin", "Olivia: ..." is not a name -
+        capitals only);)
+      @item(lines starting with white space (Gutenberg's "Enter ...") and
+        everything in [ ] ("[_Aside._]") are stage directions, not spoken;)
+      @item(ACT and SCENE headings are kept as each line's Section;)
+      @item(a Gutenberg file's header and licence (outside its "*** START"
+        and "*** END" lines) are left out;)
+      @item(a text without any speaker's name: every paragraph is a line.)
+    ) }
+  TWhisperScript = class
+  private
+    { Backing field of @link(Lines). }
+    FLines: TWhisperScriptLineArray;
+    { Backing field of @link(WordCount). }
+    FWordCount: Integer;
+  public
+    { Reads a script (see the class description); replaces what was read. }
+    procedure LoadFromText(const AText: string);
+    { The speakers, each once, in the order they first speak. }
+    function Speakers: TWhisperStringArray;
+    { The line holding script word AWord (-1 when out of range). }
+    function LineOfWord(AWord: Integer): Integer;
+    { @true when line ALine is spoken by APart: the same name, case
+      ignored, or a name that starts with it and a space (a line of 'SIR
+      ANDREW AGUECHEEK' is part 'Sir Andrew''s). }
+    function IsPart(ALine: Integer; const APart: string): Boolean;
+    { The speeches. }
+    property Lines: TWhisperScriptLineArray read FLines;
+    { All the speeches' words. }
+    property WordCount: Integer read FWordCount;
+  end;
+
+  { Where @link(TWhisperScriptFollower.Hear) found what was heard. }
+  TWhisperFollow = record
+    { What was heard is in the script (enough of its words match: half,
+      and two exactly when three or more were heard). }
+    Found: Boolean;
+    { Found away from the reading - before it, or further on than the
+      next few speeches (the whole script was searched). }
+    Jumped: Boolean;
+    { First script line of the match. }
+    FirstLine: Integer;
+    { Last script line of the match. }
+    LastLine: Integer;
+    { First script word of the match. }
+    FirstWord: Integer;
+    { Last script word of the match. }
+    LastWord: Integer;
+    { Script words of the match heard as written. }
+    Exact: Integer;
+    { Script words of the match heard a little differently. }
+    Similar: Integer;
+    { Script words inside the match not heard (passed over). }
+    Missing: Integer;
+    { Words heard that the script does not have there. }
+    Extra: TWhisperStringArray;
+    { Whole lines passed over before the match: the first (-1 = none). }
+    SkippedFirstLine: Integer;
+    { ... and the last. }
+    SkippedLastLine: Integer;
+    { The match reaches the end of LastLine (its last word, or all but
+      one): the reading goes on at the next line. }
+    LineDone: Boolean;
+  end;
+
+  { Follows a reading of a script: each utterance heard is found near
+    where the reading is (a little back, several speeches on), so the
+    reader's place is known - lines skipped, lines said again, words
+    missed or added - without being told. Words are compared as
+    @link(WhisperCheckLine) compares them. The match is a fitting
+    alignment: all of what was heard against the stretch of script it
+    best fits, a skipped script word or an added heard word costing the
+    same. Nothing found near: the whole script is searched (Jumped).
+    One thread. }
+  TWhisperScriptFollower = class
+  private
+    { The script (not owned). }
+    FScript: TWhisperScript;
+    { The script's tokens, word marks and the like (implementation's
+      TFollowData). }
+    FData: TObject;
+    { Backing field of @link(Position): the next script TOKEN expected. }
+    FPos: Integer;
+    { Finds AText's tokens in script tokens AB0..AB1 (a fitting
+      alignment). @returns(@true when the match is good enough.) }
+    function Fit(const AHeard: TWhisperStringArray; AB0, AB1: Integer; var AResult: TWhisperFollow): Boolean;
+    { First token of script word AWord (the token count past the end). }
+    function TokenOfWord(AWord: Integer): Integer;
+  public
+    { A follower at the start of AScript, which must outlive it (and not
+      be loaded again while followed). }
+    constructor Create(AScript: TWhisperScript);
+    { Frees the token data. }
+    destructor Destroy; override;
+    { Finds an utterance's text (WhisperTranscribeClip's, a listener's)
+      and moves the reading on past it. }
+    function Hear(const AText: string): TWhisperFollow;
+    { Puts the reading at the start of line ALine (a cue played, a scene
+      chosen). }
+    procedure MoveTo(ALine: Integer);
+    { The line the reading is in (Lines' length at the end). }
+    function CurrentLine: Integer;
+    { The next ACount words to be said, from the reading on ('' at the
+      end): what a prompter says when the reader dries. }
+    function NextWords(ACount: Integer): string;
+    { Line ALine as heard so far: each word exact, similar or missing (a
+      word not reached yet counts as missing), the extra words heard in
+      it, the score as WhisperCheckLine's. Best asked when LineDone. }
+    function LineCheck(ALine: Integer): TWhisperLineCheck;
+    { The script word the reading is at (WordCount at the end). }
+    function Position: Integer;
+    { The script. }
+    property Script: TWhisperScript read FScript;
+  end;
+
 { A word as the aligner compares it, its tokens joined by spaces: lower
   case, letters and digits only, Latin accents folded, ligatures expanded,
   numbers as words ('1867' gives 'eighteen sixty seven'). '' for a word of
@@ -230,11 +415,33 @@ function WhisperAlignRegions(const AAligned: TWhisperAlignedWordArray; AMinWords
   'not spoken', 'not heard', 'moved'). }
 function WhisperAlignMatchName(AMatch: TWhisperAlignMatch): string;
 
+{ Compares an expected line with what was heard (a short clip's text,
+  @link(WhisperTranscribeClip) in Whisper.Core): each word of the line is
+  exact, similar or missing, and words heard beyond it are extra. Words are
+  compared as the aligner compares a book with its recording (tokens,
+  numbers as words, similar spellings, two words against one), paired by
+  edit distance in order. Framework-free, no model: AHeard can come from
+  anywhere.
+  @param(AExpected  The line as written.)
+  @param(AHeard  What was heard.) }
+function WhisperCheckLine(const AExpected, AHeard: string): TWhisperLineCheck;
+
+{ Name of a line match ('none', 'exact', 'similar', 'missing'). }
+function WhisperLineMatchName(AMatch: TWhisperLineMatch): string;
+
 implementation
 
 const
   { Words per anchor. }
   ANCHOR_N = 3;
+  { A book trigram heard at most this many times in the transcript can be
+    an anchor (every place a candidate; the longest in-order chain picks
+    one): a passage read twice - a recording's part repeated, a reader's
+    retake - still anchors the text. It had to be heard exactly once
+    (TWhisper-34 and before): a chapter read twice had no anchors, and at
+    the start of the book its whole gap was too big to align
+    (MAX_GAP_CELLS), so it was not timed at all. }
+  ANCHOR_HEARD_MAX = 3;
   { Largest gap table (book tokens x transcript tokens) aligned token by
     token; a bigger gap (a long stretch with no anchor) is left unpaired. }
   MAX_GAP_CELLS = 4000000;
@@ -311,6 +518,10 @@ const
   { Names of the match kinds. }
   MATCH_NAMES: array[TWhisperAlignMatch] of string = ('none', 'exact', 'similar', 'interpolated',
     'not spoken', 'not heard', 'moved');
+  { Names of the line match kinds. }
+  LINE_MATCH_NAMES: array[TWhisperLineMatch] of string = ('none', 'exact', 'similar', 'missing');
+  { WhisperCheckLine: score taken off for each word heard beyond the line. }
+  LINE_EXTRA_PENALTY = 0.25;
   { Relocation: shortest run of book words not spoken that is looked for
     elsewhere, ... }
   RELOCATE_MIN_WORDS = 4;
@@ -887,18 +1098,27 @@ end;
 { Sorts pairs by book position (quicksort; positions are unique). }
 procedure SortPairs(var A: TPairArray; L, R: Integer);
 var
-  I, J, P: Integer;
-  T: TPair;
+  I, J: Integer;
+  T, P: TPair;
+
+  { X sorts before Y: by book token, and of two with the same book token
+    the later transcript token first - the longest increasing chain on the
+    transcript (FindAnchors) then takes at most one of them. }
+  function Before(const X, Y: TPair): Boolean;
+  begin
+    Result := (X.B < Y.B) or ((X.B = Y.B) and (X.T > Y.T));
+  end;
+
 begin
   while L < R do
   begin
     I := L;
     J := R;
-    P := A[(L + R) div 2].B;
+    P := A[(L + R) div 2];
     repeat
-      while A[I].B < P do
+      while Before(A[I], P) do
         Inc(I);
-      while A[J].B > P do
+      while Before(P, A[J]) do
         Dec(J);
       if I <= J then
       begin
@@ -922,12 +1142,12 @@ begin
   end;
 end;
 
-{ The trigrams of the first ACount tokens that occur once only, sorted by
-  key. }
-function UniqueGrams(const ANorm: TNormArray; ACount: Integer): TGramArray;
+{ The trigrams of the first ACount tokens that occur at most AMax times
+  (every occurrence of each), sorted by key: AMax 1 = the unique ones. }
+function GramsUpTo(const ANorm: TNormArray; ACount, AMax: Integer): TGramArray;
 var
   All: TGramArray;
-  I, J, N: Integer;
+  I, J, K, N: Integer;
 begin
   Result := nil;
   All := nil;
@@ -950,31 +1170,34 @@ begin
     J := I;
     while (J < High(All)) and (All[J + 1].Key = All[I].Key) do
       Inc(J);
-    if J = I then
-    begin
-      Result[N] := All[I];
-      Inc(N);
-    end;
+    if J - I + 1 <= AMax then
+      for K := I to J do
+      begin
+        Result[N] := All[K];
+        Inc(N);
+      end;
     I := J + 1;
   end;
   SetLength(Result, N);
 end;
 
-{ The anchors: trigrams unique on both sides, the longest chain increasing
-  in both, as token pairs (every token of each kept trigram). }
+{ The anchors: trigrams once in the book and at most ANCHOR_HEARD_MAX
+  times in the transcript (a candidate for each place heard), the longest
+  chain increasing in both, as token pairs (every token of each kept
+  trigram). }
 function FindAnchors(const AB, AT: TTokens; out AAnchorCount: Integer): TPairArray;
 var
   GB, GT: TGramArray;
   Cand: TPairArray;
-  I, J, N, Lo, Hi, Mid, Len, K, LastB, LastT: Integer;
+  I, J, J2, N, Lo, Hi, Mid, Len, K, LastB, LastT: Integer;
   TailIdx, Prev, Chain: TIntArray;
 begin
   Result := nil;
   AAnchorCount := 0;
-  GB := UniqueGrams(AB.Norm, AB.Count);
-  GT := UniqueGrams(AT.Norm, AT.Count);
+  GB := GramsUpTo(AB.Norm, AB.Count, 1);
+  GT := GramsUpTo(AT.Norm, AT.Count, ANCHOR_HEARD_MAX);
   Cand := nil;
-  SetLength(Cand, Length(GB));
+  SetLength(Cand, Length(GB) * ANCHOR_HEARD_MAX);
   N := 0;
   I := 0;
   J := 0;
@@ -985,12 +1208,19 @@ begin
       Inc(J)
     else
     begin
-      Cand[N].B := GB[I].Pos;
-      Cand[N].T := GT[J].Pos;
-      Cand[N].Exact := True;
-      Inc(N);
+      // every place the transcript has it (GT is sorted by key: they are
+      // next to each other)
+      J2 := J;
+      while (J2 <= High(GT)) and (GT[J2].Key = GB[I].Key) do
+      begin
+        Cand[N].B := GB[I].Pos;
+        Cand[N].T := GT[J2].Pos;
+        Cand[N].Exact := True;
+        Inc(N);
+        Inc(J2);
+      end;
       Inc(I);
-      Inc(J);
+      J := J2;
     end;
   SetLength(Cand, N);
   if N = 0 then
@@ -2217,6 +2447,809 @@ begin
       Inc(N);
     end;
     I := J + 1;
+  end;
+end;
+
+function WhisperLineMatchName(AMatch: TWhisperLineMatch): string;
+begin
+  Result := LINE_MATCH_NAMES[AMatch];
+end;
+
+function WhisperCheckLine(const AExpected, AHeard: string): TWhisperLineCheck;
+var
+  Heard: TWhisperStringArray;
+  BT, HT: TTokens;
+  Pairs: TPairArray;
+  N, I, W, Hearable: Integer;
+  Tokens, PairedTokens, ExactTokens: TIntArray;
+  HeardUsed: TBoolArray;
+begin
+  Result := Default(TWhisperLineCheck);
+  Result.Words := WhisperSplitText(AExpected);
+  Heard := WhisperSplitText(AHeard);
+  SetLength(Result.Matches, Length(Result.Words));
+  // tokens of both sides, as AlignPass makes them
+  BT.Norm := nil;
+  BT.Word := nil;
+  BT.Count := 0;
+  BT.SilenceAfter := nil;
+  for I := 0 to High(Result.Words) do
+    AddTokens(Result.Words[I], I, BT, PrevOf(Result.Words, I));
+  HT.Norm := nil;
+  HT.Word := nil;
+  HT.Count := 0;
+  HT.SilenceAfter := nil;
+  for I := 0 to High(Heard) do
+    AddTokens(Heard[I], I, HT, PrevOf(Heard, I));
+  // one gap: the whole line against all that was heard (a line is small)
+  Pairs := nil;
+  N := 0;
+  AlignGap(BT, HT, 0, BT.Count - 1, 0, HT.Count - 1, False, Pairs, N);
+  // per word of the line: its tokens, those paired, those paired exactly
+  Tokens := nil;
+  PairedTokens := nil;
+  ExactTokens := nil;
+  SetLength(Tokens, Length(Result.Words));
+  SetLength(PairedTokens, Length(Result.Words));
+  SetLength(ExactTokens, Length(Result.Words));
+  for I := 0 to BT.Count - 1 do
+    Inc(Tokens[BT.Word[I]]);
+  HeardUsed := nil;
+  SetLength(HeardUsed, Length(Heard));
+  for I := 0 to N - 1 do
+  begin
+    W := BT.Word[Pairs[I].B];
+    Inc(PairedTokens[W]);
+    if Pairs[I].Exact then
+      Inc(ExactTokens[W]);
+    HeardUsed[HT.Word[Pairs[I].T]] := True;
+  end;
+  // a token paired twice (a two-for-one join) counts once
+  Hearable := 0;
+  for W := 0 to High(Result.Words) do
+  begin
+    if Tokens[W] = 0 then
+      Result.Matches[W] := wlmNone
+    else if (ExactTokens[W] >= Tokens[W]) and (PairedTokens[W] >= Tokens[W]) then
+      Result.Matches[W] := wlmExact
+    else if PairedTokens[W] > 0 then
+      Result.Matches[W] := wlmSimilar
+    else
+      Result.Matches[W] := wlmMissing;
+    case Result.Matches[W] of
+      wlmExact: Inc(Result.Exact);
+      wlmSimilar: Inc(Result.Similar);
+      wlmMissing: Inc(Result.Missing);
+    end;
+    if Tokens[W] > 0 then
+      Inc(Hearable);
+  end;
+  // words heard that nothing in the line paired with (a word of only
+  // punctuation is neither heard nor extra)
+  for I := 0 to High(Heard) do
+    if not HeardUsed[I] and (WhisperNormalizeWord(Heard[I]) <> '') then
+    begin
+      SetLength(Result.Extra, Length(Result.Extra) + 1);
+      Result.Extra[High(Result.Extra)] := Heard[I];
+    end;
+  if Hearable > 0 then
+  begin
+    Result.Score := (Result.Exact + Result.Similar / 2 - LINE_EXTRA_PENALTY * Length(Result.Extra)) / Hearable;
+    if Result.Score < 0 then
+      Result.Score := 0;
+  end;
+end;
+
+{ TWhisperScript }
+
+const
+  { Longest speaker's name, characters. }
+  SCRIPT_MAX_NAME = 40;
+
+{ True when ALine (trimmed) starts with a speaker's name: capitals (and
+  spaces, apostrophes, hyphens, full stops; two letters at least) ending
+  with '.' or ':' and then the end of the line (AName alone) or a space and
+  the speech (ASpeech). The name runs to the LAST such stop before the
+  first character a name cannot hold ("MRS. HALE: I'm going", "MR.
+  HENDERSON. Well"); a ':' always ends it. }
+function ScriptName(const ALine: string; out AName, ASpeech: string): Boolean;
+var
+  I, Letters, Stop: Integer;
+  C: Char;
+begin
+  AName := '';
+  ASpeech := '';
+  Letters := 0;
+  Stop := 0;
+  for I := 1 to Length(ALine) do
+  begin
+    C := ALine[I];
+    if CharInSet(C, ['A'..'Z']) then
+      Inc(Letters)
+    else if CharInSet(C, ['.', ':']) and (Letters >= 2) and (ALine[I - 1] <> ' ') and
+      ((I = Length(ALine)) or (ALine[I + 1] = ' ')) then
+    begin
+      if I - 1 > SCRIPT_MAX_NAME then
+        Break;
+      Stop := I;
+      if C = ':' then
+        Break;
+    end
+    else if not CharInSet(C, [' ', '''', '-', '.']) then
+      Break;
+  end;
+  Result := Stop > 0;
+  if Result then
+  begin
+    AName := Trim(Copy(ALine, 1, Stop - 1));
+    ASpeech := Trim(Copy(ALine, Stop + 1, MaxInt));
+  end;
+end;
+
+{ True when ALine is a play's ACT or SCENE heading: the word in capitals,
+  a space, a number (Roman or not) and a full stop ("ACT I.", "SCENE II.
+  The sea-coast."). A contents list ("ACT I", "Scene I. ...") and "SCENE:
+  A City in Illyria" are not. }
+function ScriptHeading(const ALine: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Pos('ACT ', ALine) = 1 then
+    I := 5
+  else if Pos('SCENE ', ALine) = 1 then
+    I := 7
+  else
+    Exit;
+  if (I > Length(ALine)) or not CharInSet(ALine[I], ['I', 'V', 'X', 'L', 'C', '0'..'9']) then
+    Exit;
+  while (I <= Length(ALine)) and CharInSet(ALine[I], ['I', 'V', 'X', 'L', 'C', '0'..'9']) do
+    Inc(I);
+  Result := (I <= Length(ALine)) and (ALine[I] = '.');
+end;
+
+{ AText without what is in [ ] and without Gutenberg's italic marks ('_'),
+  runs of white space as one space. }
+function ScriptSpoken(const AText: string): string;
+var
+  I, Depth: Integer;
+  C: Char;
+begin
+  Result := '';
+  Depth := 0;
+  for I := 1 to Length(AText) do
+  begin
+    C := AText[I];
+    if C = '[' then
+      Inc(Depth)
+    else if C = ']' then
+    begin
+      if Depth > 0 then
+        Dec(Depth);
+    end
+    else if (Depth = 0) and (C <> '_') then
+    begin
+      if CharInSet(C, [#9, #10, #13]) then
+        C := ' ';
+      if (C <> ' ') or ((Result <> '') and (Result[Length(Result)] <> ' ')) then
+        Result := Result + C;
+    end;
+  end;
+  Result := Trim(Result);
+end;
+
+procedure TWhisperScript.LoadFromText(const AText: string);
+var
+  Src: TStringList;
+  I, First, Last: Integer;
+  Line, Name, Speech, Section, Speaker, Text: string;
+  HasNames, InSpeech: Boolean;
+
+  { Ends the speech being collected. }
+  procedure Flush;
+  var
+    L: TWhisperScriptLine;
+  begin
+    Text := ScriptSpoken(Text);
+    if Text <> '' then
+    begin
+      L.Speaker := Speaker;
+      L.Text := Text;
+      L.Words := WhisperSplitText(Text);
+      L.FirstWord := FWordCount;
+      L.Section := Section;
+      Inc(FWordCount, Length(L.Words));
+      SetLength(FLines, Length(FLines) + 1);
+      FLines[High(FLines)] := L;
+    end;
+    Text := '';
+  end;
+
+begin
+  FLines := nil;
+  FWordCount := 0;
+  Src := TStringList.Create;
+  try
+    Src.Text := AText;
+    // a Gutenberg file: only what is between its START and END lines
+    First := 0;
+    Last := Src.Count - 1;
+    for I := 0 to Src.Count - 1 do
+      if Pos('*** START OF', Src[I]) = 1 then
+        First := I + 1
+      else if (Pos('*** END OF', Src[I]) = 1) and (I > First) then
+      begin
+        Last := I - 1;
+        Break;
+      end;
+    // a play with ACT / SCENE headings starts at the first (what is before
+    // it - a contents list, the characters - is not spoken)
+    for I := First to Last do
+      if ScriptHeading(Src[I]) then
+      begin
+        First := I;
+        Break;
+      end;
+    // speakers' names at all?
+    HasNames := False;
+    for I := First to Last do
+      if (Src[I] <> '') and not CharInSet(Src[I][1], [' ', #9]) and ScriptName(Trim(Src[I]), Name, Speech) and
+        not ScriptHeading(Src[I]) then
+      begin
+        HasNames := True;
+        Break;
+      end;
+    Section := '';
+    Speaker := '';
+    Text := '';
+    InSpeech := not HasNames;
+    for I := First to Last do
+    begin
+      Line := TrimRight(Src[I]);
+      if Trim(Line) = '' then
+      begin
+        // a blank line ends a speech (and a paragraph)
+        Flush;
+        if HasNames then
+          InSpeech := False;
+        Continue;
+      end;
+      // indented: a stage direction (" Enter Viola.") - but inside a
+      // speech, a song or verse set in ("  O mistress mine")
+      if CharInSet(Line[1], [' ', #9]) and not (HasNames and InSpeech) then
+        Continue;
+      if ScriptHeading(Line) then
+      begin
+        Flush;
+        if Pos('ACT ', Line) = 1 then
+          Section := Trim(Line)
+        else if Pos(' SCENE', Section) > 0 then
+          Section := Copy(Section, 1, Pos(' SCENE', Section) - 1) + ' ' + Trim(Line)
+        else
+          Section := Trim(Section + ' ' + Trim(Line));
+        if HasNames then
+          InSpeech := False;
+        Continue;
+      end;
+      // a name is never set in (" M.O.A.I. doth sway" is a song's line)
+      if HasNames and not CharInSet(Line[1], [' ', #9]) and ScriptName(Trim(Line), Name, Speech) then
+      begin
+        Flush;
+        Speaker := Name;
+        Text := Speech;
+        InSpeech := True;
+        Continue;
+      end;
+      if not InSpeech then
+        Continue;   // text outside a speech: the list of characters, a title
+      if Text <> '' then
+        Text := Text + ' ';
+      Text := Text + Line;
+    end;
+    Flush;
+  finally
+    Src.Free;
+  end;
+end;
+
+function TWhisperScript.Speakers: TWhisperStringArray;
+var
+  I, J: Integer;
+  Seen: Boolean;
+begin
+  Result := nil;
+  for I := 0 to High(FLines) do
+  begin
+    if FLines[I].Speaker = '' then
+      Continue;
+    Seen := False;
+    for J := 0 to High(Result) do
+      if Result[J] = FLines[I].Speaker then
+      begin
+        Seen := True;
+        Break;
+      end;
+    if not Seen then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := FLines[I].Speaker;
+    end;
+  end;
+end;
+
+function TWhisperScript.LineOfWord(AWord: Integer): Integer;
+var
+  Lo, Hi, Mid: Integer;
+begin
+  Result := -1;
+  if (AWord < 0) or (AWord >= FWordCount) then
+    Exit;
+  Lo := 0;
+  Hi := High(FLines);
+  while Lo <= Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    if FLines[Mid].FirstWord > AWord then
+      Hi := Mid - 1
+    else if FLines[Mid].FirstWord + Length(FLines[Mid].Words) <= AWord then
+      Lo := Mid + 1
+    else
+      Exit(Mid);
+  end;
+end;
+
+function TWhisperScript.IsPart(ALine: Integer; const APart: string): Boolean;
+var
+  S, P: string;
+begin
+  Result := False;
+  if (ALine < 0) or (ALine > High(FLines)) or (Trim(APart) = '') then
+    Exit;
+  S := UpperCase(FLines[ALine].Speaker);
+  P := UpperCase(Trim(APart));
+  Result := (S = P) or (Pos(P + ' ', S) = 1);
+end;
+
+{ TWhisperScriptFollower }
+
+const
+  { Script tokens before the reading searched (a phrase said again). }
+  FOLLOW_BACK = 40;
+  { Script tokens after the reading searched, at least (several speeches). }
+  FOLLOW_AHEAD = 300;
+  { Trace of the fitting alignment: a heard token paired with a script one. }
+  TRACE_PAIR = 0;
+  { ... a heard token added (not in the script there). }
+  TRACE_EXTRA = 1;
+  { ... a script token passed over. }
+  TRACE_SKIP = 2;
+  { Word marks: not heard yet. }
+  MARK_NONE = 0;
+  { ... heard as written. }
+  MARK_EXACT = 1;
+  { ... heard a little differently. }
+  MARK_SIMILAR = 2;
+  { ... passed over. }
+  MARK_MISSING = 3;
+
+type
+  { What a follower keeps of its script. }
+  TFollowData = class
+  public
+    { The script's tokens (Word = script word index). }
+    Tokens: TTokens;
+    { First token of each script word (Tokens.Count for a word without
+      tokens at the end); one more entry: Tokens.Count. }
+    WordToken: TIntArray;
+    { A mark per script word (MARK_...). }
+    Marks: array of Byte;
+    { Extra words heard in each line. }
+    LineExtra: array of TWhisperStringArray;
+  end;
+
+constructor TWhisperScriptFollower.Create(AScript: TWhisperScript);
+var
+  D: TFollowData;
+  L, W, G: Integer;
+begin
+  inherited Create;
+  FScript := AScript;
+  D := TFollowData.Create;
+  FData := D;
+  D.Tokens.Norm := nil;
+  D.Tokens.Word := nil;
+  D.Tokens.Count := 0;
+  D.Tokens.SilenceAfter := nil;
+  SetLength(D.WordToken, FScript.WordCount + 1);
+  SetLength(D.Marks, FScript.WordCount);
+  SetLength(D.LineExtra, Length(FScript.Lines));
+  G := 0;
+  for L := 0 to High(FScript.Lines) do
+    for W := 0 to High(FScript.Lines[L].Words) do
+    begin
+      D.WordToken[G] := D.Tokens.Count;
+      AddTokens(FScript.Lines[L].Words[W], G, D.Tokens, PrevOf(FScript.Lines[L].Words, W));
+      Inc(G);
+    end;
+  D.WordToken[FScript.WordCount] := D.Tokens.Count;
+  FPos := 0;
+end;
+
+destructor TWhisperScriptFollower.Destroy;
+begin
+  FData.Free;
+  inherited;
+end;
+
+function TWhisperScriptFollower.TokenOfWord(AWord: Integer): Integer;
+var
+  D: TFollowData;
+begin
+  D := TFollowData(FData);
+  if AWord < 0 then
+    AWord := 0;
+  if AWord > FScript.WordCount then
+    AWord := FScript.WordCount;
+  Result := D.WordToken[AWord];
+end;
+
+function TWhisperScriptFollower.Fit(const AHeard: TWhisperStringArray; AB0, AB1: Integer;
+  var AResult: TWhisperFollow): Boolean;
+var
+  D: TFollowData;
+  HT: TTokens;
+  M, N, I, J, Best, T, FirstT, LastT, W, W0, W1, Stride: Integer;
+  Prev, Cur, Swap: array of Double;
+  Trace: array of Byte;
+  Diag, Up, Left, Cost, BestCost: Double;
+  Pair: TIntArray;      // script token paired with each heard token (-1 none)
+  PairExact: TBoolArray;
+  ExactPairs, SimilarPairs: Integer;
+  TokExact, TokPaired, TokCount: TIntArray;
+  HeardUsed: TBoolArray;
+begin
+  Result := False;
+  D := TFollowData(FData);
+  HT.Norm := nil;
+  HT.Word := nil;
+  HT.Count := 0;
+  HT.SilenceAfter := nil;
+  for I := 0 to High(AHeard) do
+    AddTokens(AHeard[I], I, HT, PrevOf(AHeard, I));
+  M := HT.Count;
+  N := AB1 - AB0 + 1;
+  if (M = 0) or (N <= 0) or (Int64(M) * N > MAX_GAP_CELLS) then
+    Exit;
+  // the fitting alignment: all heard tokens, a stretch of the script
+  // (free to start and end anywhere), rows = heard, columns = script
+  Stride := N + 1;
+  Prev := nil;
+  Cur := nil;
+  Trace := nil;
+  SetLength(Prev, N + 1);
+  SetLength(Cur, N + 1);
+  SetLength(Trace, (M + 1) * Stride);
+  for J := 0 to N do
+    Prev[J] := 0;
+  for I := 1 to M do
+  begin
+    Cur[0] := I * COST_GAP;
+    Trace[I * Stride] := TRACE_EXTRA;
+    for J := 1 to N do
+    begin
+      if HT.Norm[I - 1] = D.Tokens.Norm[AB0 + J - 1] then
+        Diag := Prev[J - 1]
+      else if Similar(HT.Norm[I - 1], D.Tokens.Norm[AB0 + J - 1]) then
+        Diag := Prev[J - 1] + COST_SIMILAR
+      else
+        Diag := Prev[J - 1] + COST_GAP;   // a word heard wrong: as one gap, not two
+      Up := Prev[J] + COST_GAP;
+      Left := Cur[J - 1] + COST_GAP;
+      if (Diag <= Up) and (Diag <= Left) then
+      begin
+        Cur[J] := Diag;
+        Trace[I * Stride + J] := TRACE_PAIR;
+      end
+      else if Up <= Left then
+      begin
+        Cur[J] := Up;
+        Trace[I * Stride + J] := TRACE_EXTRA;
+      end
+      else
+      begin
+        Cur[J] := Left;
+        Trace[I * Stride + J] := TRACE_SKIP;
+      end;
+    end;
+    Swap := Prev;
+    Prev := Cur;
+    Cur := Swap;
+  end;
+  // the end: least cost; of equal ones the nearest the reading
+  Best := 0;
+  BestCost := MaxInt;
+  for J := 0 to N do
+  begin
+    Cost := Prev[J] + 0.0001 * Abs(AB0 + J - 1 - (FPos + M - 1));
+    if Cost < BestCost then
+    begin
+      BestCost := Cost;
+      Best := J;
+    end;
+  end;
+  // back: which heard token went with which script token
+  Pair := nil;
+  PairExact := nil;
+  SetLength(Pair, M);
+  SetLength(PairExact, M);
+  for I := 0 to M - 1 do
+    Pair[I] := -1;
+  I := M;
+  J := Best;
+  while I > 0 do
+  begin
+    case Trace[I * Stride + J] of
+      TRACE_PAIR:
+        begin
+          if (HT.Norm[I - 1] = D.Tokens.Norm[AB0 + J - 1]) or Similar(HT.Norm[I - 1], D.Tokens.Norm[AB0 + J - 1]) then
+          begin
+            Pair[I - 1] := AB0 + J - 1;
+            PairExact[I - 1] := HT.Norm[I - 1] = D.Tokens.Norm[AB0 + J - 1];
+          end;
+          Dec(I);
+          Dec(J);
+        end;
+      TRACE_EXTRA:
+        Dec(I);
+    else
+      Dec(J);
+    end;
+  end;
+  ExactPairs := 0;
+  SimilarPairs := 0;
+  FirstT := -1;
+  LastT := -1;
+  for I := 0 to M - 1 do
+    if Pair[I] >= 0 then
+    begin
+      if PairExact[I] then
+        Inc(ExactPairs)
+      else
+        Inc(SimilarPairs);
+      if FirstT < 0 then
+        FirstT := Pair[I];
+      LastT := Pair[I];
+    end;
+  // good enough: half of what was heard, two exactly when 3+ were heard
+  if (FirstT < 0) or (ExactPairs + SimilarPairs / 2 < M / 2) or ((M >= 3) and (ExactPairs < 2)) or
+    ((M < 3) and (ExactPairs < 1)) then
+    Exit;
+  Result := True;
+  // per script word of the match: its tokens, those paired, exactly
+  W0 := D.Tokens.Word[FirstT];
+  W1 := D.Tokens.Word[LastT];
+  TokCount := nil;
+  TokPaired := nil;
+  TokExact := nil;
+  SetLength(TokCount, W1 - W0 + 1);
+  SetLength(TokPaired, W1 - W0 + 1);
+  SetLength(TokExact, W1 - W0 + 1);
+  for T := TokenOfWord(W0) to TokenOfWord(W1 + 1) - 1 do
+    Inc(TokCount[D.Tokens.Word[T] - W0]);
+  HeardUsed := nil;
+  SetLength(HeardUsed, Length(AHeard));
+  for I := 0 to M - 1 do
+    if Pair[I] >= 0 then
+    begin
+      W := D.Tokens.Word[Pair[I]] - W0;
+      Inc(TokPaired[W]);
+      if PairExact[I] then
+        Inc(TokExact[W]);
+      HeardUsed[HT.Word[I]] := True;
+    end;
+  AResult.Found := True;
+  AResult.FirstWord := W0;
+  AResult.LastWord := W1;
+  AResult.FirstLine := FScript.LineOfWord(W0);
+  AResult.LastLine := FScript.LineOfWord(W1);
+  AResult.Exact := 0;
+  AResult.Similar := 0;
+  AResult.Missing := 0;
+  for W := 0 to W1 - W0 do
+  begin
+    if TokCount[W] = 0 then
+      Continue;   // punctuation only
+    if (TokExact[W] >= TokCount[W]) and (TokPaired[W] >= TokCount[W]) then
+    begin
+      D.Marks[W0 + W] := MARK_EXACT;
+      Inc(AResult.Exact);
+    end
+    else if TokPaired[W] > 0 then
+    begin
+      D.Marks[W0 + W] := MARK_SIMILAR;
+      Inc(AResult.Similar);
+    end
+    else
+    begin
+      D.Marks[W0 + W] := MARK_MISSING;
+      Inc(AResult.Missing);
+    end;
+  end;
+  AResult.Extra := nil;
+  for I := 0 to High(AHeard) do
+    if not HeardUsed[I] and (WhisperNormalizeWord(AHeard[I]) <> '') then
+    begin
+      SetLength(AResult.Extra, Length(AResult.Extra) + 1);
+      AResult.Extra[High(AResult.Extra)] := AHeard[I];
+    end;
+end;
+
+function TWhisperScriptFollower.Hear(const AText: string): TWhisperFollow;
+var
+  D: TFollowData;
+  Heard: TWhisperStringArray;
+  OldPos, B0, B1, OldWord, L, W, LineEnd, I, Ahead: Integer;
+begin
+  D := TFollowData(FData);
+  Result := Default(TWhisperFollow);
+  Result.FirstLine := -1;
+  Result.LastLine := -1;
+  Result.FirstWord := -1;
+  Result.LastWord := -1;
+  Result.SkippedFirstLine := -1;
+  Result.SkippedLastLine := -1;
+  Heard := WhisperSplitText(AText);
+  if (Length(Heard) = 0) or (D.Tokens.Count = 0) then
+    Exit;
+  OldPos := FPos;
+  Ahead := FOLLOW_AHEAD;
+  if 4 * Length(Heard) > Ahead then
+    Ahead := 4 * Length(Heard);
+  B0 := FPos - FOLLOW_BACK;
+  if B0 < 0 then
+    B0 := 0;
+  B1 := FPos + Ahead;
+  if B1 > D.Tokens.Count - 1 then
+    B1 := D.Tokens.Count - 1;
+  if not Fit(Heard, B0, B1, Result) then
+  begin
+    // not near the reading: anywhere in the script - for three words or
+    // more (one word is in a play a hundred times)
+    if (Length(Heard) < 3) or ((B0 = 0) and (B1 = D.Tokens.Count - 1)) or
+      not Fit(Heard, 0, D.Tokens.Count - 1, Result) then
+      Exit;
+    Result.Jumped := True;
+  end;
+  // lines passed over between the reading and the match (not after a
+  // jump: the reader chose to go there)
+  OldWord := FScript.WordCount;
+  if OldPos < D.Tokens.Count then
+    OldWord := D.Tokens.Word[OldPos];
+  if (Result.FirstWord > OldWord) and not Result.Jumped then
+  begin
+    for W := OldWord to Result.FirstWord - 1 do
+      if D.Marks[W] = MARK_NONE then
+        D.Marks[W] := MARK_MISSING;
+    for L := FScript.LineOfWord(OldWord) to Result.FirstLine - 1 do
+      if (L >= 0) and (FScript.Lines[L].FirstWord >= OldWord) and (Length(FScript.Lines[L].Words) > 0) then
+      begin
+        if Result.SkippedFirstLine < 0 then
+          Result.SkippedFirstLine := L;
+        Result.SkippedLastLine := L;
+      end;
+  end;
+  // the reading goes on after the match; a line ended but for its last
+  // word is done (the word missed)
+  L := Result.LastLine;
+  LineEnd := FScript.Lines[L].FirstWord + Length(FScript.Lines[L].Words) - 1;
+  Result.LineDone := Result.LastWord >= LineEnd - 1;
+  if Result.LineDone then
+  begin
+    for I := Result.LastWord + 1 to LineEnd do
+      if (D.Marks[I] = MARK_NONE) and (WhisperNormalizeWord(FScript.Lines[L].Words[I -
+        FScript.Lines[L].FirstWord]) <> '') then
+        D.Marks[I] := MARK_MISSING;
+    FPos := TokenOfWord(LineEnd + 1);
+  end
+  else
+    FPos := TokenOfWord(Result.LastWord + 1);
+  // the extra words heard, kept with the line the match ends in
+  for I := 0 to High(Result.Extra) do
+  begin
+    SetLength(D.LineExtra[L], Length(D.LineExtra[L]) + 1);
+    D.LineExtra[L][High(D.LineExtra[L])] := Result.Extra[I];
+  end;
+end;
+
+procedure TWhisperScriptFollower.MoveTo(ALine: Integer);
+begin
+  if ALine < 0 then
+    ALine := 0;
+  if ALine >= Length(FScript.Lines) then
+    FPos := TokenOfWord(FScript.WordCount)
+  else
+    FPos := TokenOfWord(FScript.Lines[ALine].FirstWord);
+end;
+
+function TWhisperScriptFollower.Position: Integer;
+var
+  D: TFollowData;
+begin
+  D := TFollowData(FData);
+  if FPos >= D.Tokens.Count then
+    Result := FScript.WordCount
+  else
+    Result := D.Tokens.Word[FPos];
+end;
+
+function TWhisperScriptFollower.CurrentLine: Integer;
+begin
+  if Position >= FScript.WordCount then
+    Result := Length(FScript.Lines)
+  else
+    Result := FScript.LineOfWord(Position);
+end;
+
+function TWhisperScriptFollower.NextWords(ACount: Integer): string;
+var
+  W, L, N: Integer;
+begin
+  Result := '';
+  W := Position;
+  N := 0;
+  while (W < FScript.WordCount) and (N < ACount) do
+  begin
+    L := FScript.LineOfWord(W);
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + FScript.Lines[L].Words[W - FScript.Lines[L].FirstWord];
+    Inc(W);
+    Inc(N);
+  end;
+end;
+
+function TWhisperScriptFollower.LineCheck(ALine: Integer): TWhisperLineCheck;
+var
+  D: TFollowData;
+  W, Hearable: Integer;
+begin
+  D := TFollowData(FData);
+  Result := Default(TWhisperLineCheck);
+  if (ALine < 0) or (ALine > High(FScript.Lines)) then
+    Exit;
+  Result.Words := Copy(FScript.Lines[ALine].Words);
+  SetLength(Result.Matches, Length(Result.Words));
+  Hearable := 0;
+  for W := 0 to High(Result.Words) do
+  begin
+    if WhisperNormalizeWord(Result.Words[W]) = '' then
+    begin
+      Result.Matches[W] := wlmNone;
+      Continue;
+    end;
+    Inc(Hearable);
+    case D.Marks[FScript.Lines[ALine].FirstWord + W] of
+      MARK_EXACT:
+        begin
+          Result.Matches[W] := wlmExact;
+          Inc(Result.Exact);
+        end;
+      MARK_SIMILAR:
+        begin
+          Result.Matches[W] := wlmSimilar;
+          Inc(Result.Similar);
+        end;
+    else
+      Result.Matches[W] := wlmMissing;
+      Inc(Result.Missing);
+    end;
+  end;
+  Result.Extra := Copy(D.LineExtra[ALine]);
+  if Hearable > 0 then
+  begin
+    Result.Score := (Result.Exact + Result.Similar / 2 - LINE_EXTRA_PENALTY * Length(Result.Extra)) / Hearable;
+    if Result.Score < 0 then
+      Result.Score := 0;
   end;
 end;
 

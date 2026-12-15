@@ -24,3 +24,5 @@ redistributable_bin/*
 *.so
 *.so.*
 *.dylib
+# whispercapture's CMake output
+native/whispercapture/build*/

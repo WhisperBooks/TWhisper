@@ -190,6 +190,7 @@
         <DCCReference Include="..\lib\Whisper.Align.pas"/>
         <DCCReference Include="..\lib\Whisper.Core.pas"/>
         <DCCReference Include="..\lib\Whisper.AudioSet.pas"/>
+        <DCCReference Include="..\lib\Whisper.Capture.pas"/>
         <DCCReference Include="..\lib\Whisper.Components.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
